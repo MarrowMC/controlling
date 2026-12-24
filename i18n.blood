@@ -1,0 +1,152 @@
+namespace controlling
+
+// Cached localized labels for Controlling (12 upstream Controlling keys,
+// Searchables `options.search`, and 6 vanilla Minecraft `26.4.1` keys).
+
+/// Cached localized strings for the Controlling `Key Binds` screen.
+pub struct Labels {
+    /// `controls.keybinds.title` ("Key Binds").
+    pub title: str
+    /// `options.search` ("Search").
+    pub search_hint: str
+    /// `controls.reset` ("Reset").
+    pub reset: str
+    /// `controls.resetAll` ("Reset Keys").
+    pub reset_all: str
+    /// `options.confirmReset` ("Confirm?").
+    pub confirm_reset: str
+    /// `options.showAll` ("Show All").
+    pub show_all: str
+    /// `options.showConflicts` ("Show Conflicts").
+    pub show_conflicts: str
+    /// `options.showNone` ("Show Unbound").
+    pub show_none: str
+    /// `options.availableKeys` ("Available Keys").
+    pub available_keys: str
+    /// `options.toggleFree` ("Toggle Free").
+    pub toggle_free: str
+    /// `options.sort` ("Sort").
+    pub sort: str
+    /// `options.sortNone` ("None").
+    pub sort_none: str
+    /// `options.sortAZ` ("A->Z").
+    pub sort_az: str
+    /// `options.sortZA` ("Z->A").
+    pub sort_za: str
+    /// `options.sortKeyAZ` ("Key A->Z").
+    pub sort_key_az: str
+    /// `options.sortKeyZA` ("Key Z->A").
+    pub sort_key_za: str
+    /// `gui.done` ("Done").
+    pub done: str
+    /// `key.keyboard.unknown` ("Not Bound").
+    pub not_bound: str
+    /// `controls.keybinds.duplicateKeybinds` ("This key is also used for:\n%s").
+    pub duplicate_keybinds: str
+}
+
+/// Returns built-in `en_us` defaults matching upstream Controlling, Searchables, and MC `26.4.1`.
+pub fn labels_default() -> Labels {
+    Labels {
+        title: "Key Binds"
+        search_hint: "Search"
+        reset: "Reset"
+        reset_all: "Reset Keys"
+        confirm_reset: "Confirm?"
+        show_all: "Show All"
+        show_conflicts: "Show Conflicts"
+        show_none: "Show Unbound"
+        available_keys: "Available Keys"
+        toggle_free: "Toggle Free"
+        sort: "Sort"
+        sort_none: "None"
+        sort_az: "A->Z"
+        sort_za: "Z->A"
+        sort_key_az: "Key A->Z"
+        sort_key_za: "Key Z->A"
+        done: "Done"
+        not_bound: "Not Bound"
+        duplicate_keybinds: "This key is also used for:\n%s"
+    }
+}
+
+/// Resolves `key` via `marrow.Assets.localize(xxh64(key, 0), ...)`, returning `fallback`
+/// when absent, oversized, or invalid UTF-8.
+pub fn localize_or(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let h: u64 = std.hash.xxh64(key, 0u64)
+    let buf: [u8; 256] = [0u8; 256]
+    let total: u32 = marrow.Assets.localize(h, mut buf)
+    if total == 0u32 || total.to_u64() > 256u64 {
+        return fallback.clone()
+    }
+    let n: u64 = total.to_u64()
+    if !std.bytes.is_valid_utf8(buf[0u64..n]) {
+        return fallback.clone()
+    }
+    try { std.text.from_utf8_slice(buf[0u64..n])? } catch { std.Malformed { .. } => fallback.clone() }
+}
+
+/// Loads all Controlling UI labels from `marrow.Assets.localize` with `en_us` fallbacks.
+pub fn labels_load() -> Labels needs { marrow.Assets } {
+    let d: Labels = labels_default()
+    Labels {
+        title: localize_or("controls.keybinds.title", d.title)
+        search_hint: localize_or("options.search", d.search_hint)
+        reset: localize_or("controls.reset", d.reset)
+        reset_all: localize_or("controls.resetAll", d.reset_all)
+        confirm_reset: localize_or("options.confirmReset", d.confirm_reset)
+        show_all: localize_or("options.showAll", d.show_all)
+        show_conflicts: localize_or("options.showConflicts", d.show_conflicts)
+        show_none: localize_or("options.showNone", d.show_none)
+        available_keys: localize_or("options.availableKeys", d.available_keys)
+        toggle_free: localize_or("options.toggleFree", d.toggle_free)
+        sort: localize_or("options.sort", d.sort)
+        sort_none: localize_or("options.sortNone", d.sort_none)
+        sort_az: localize_or("options.sortAZ", d.sort_az)
+        sort_za: localize_or("options.sortZA", d.sort_za)
+        sort_key_az: localize_or("options.sortKeyAZ", d.sort_key_az)
+        sort_key_za: localize_or("options.sortKeyZA", d.sort_key_za)
+        done: localize_or("gui.done", d.done)
+        not_bound: localize_or("key.keyboard.unknown", d.not_bound)
+        duplicate_keybinds: localize_or("controls.keybinds.duplicateKeybinds", d.duplicate_keybinds)
+    }
+}
+
+/// Formats the `Sort: <mode>` button label matching upstream `SortOrder.getDisplay()`.
+pub fn format_sort_label(lbl: Labels, order: SortOrder) -> str {
+    let mode: str = match order {
+        .None => lbl.sort_none,
+        .Az => lbl.sort_az,
+        .Za => lbl.sort_za,
+        .KeyAz => lbl.sort_key_az,
+        .KeyZa => lbl.sort_key_za,
+    }
+    "${lbl.sort}: ${mode}"
+}
+
+/// Replaces the first `%s` in `template` with `duplicates` (appending `duplicates`
+/// if `template` contains no `%s`).
+pub fn format_duplicate_tooltip(template: str, duplicates: str) -> str {
+    let raw: [u8] = template
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if raw[i] == '%' && raw[i + 1u64] == 's' {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - 2u64 + duplicates.len())
+            if i > 0u64 {
+                out.push_bytes(raw[0u64..i])
+            }
+            out.push_str(duplicates)
+            if i + 2u64 < n {
+                out.push_bytes(raw[(i + 2u64)..n])
+            }
+            return try { out.to_str()? } catch { std.Malformed { .. } => duplicates.clone() }
+        }
+        i += 1u64
+    }
+    if n == 0u64 {
+        duplicates.clone()
+    } else {
+        "${template} ${duplicates}"
+    }
+}

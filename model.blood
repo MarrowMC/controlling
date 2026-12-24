@@ -1,0 +1,1514 @@
+namespace controlling
+
+// Keybind catalog, CSR conflict matrix, `DisplayMode`, `SortOrder`,
+// `FreeKeysList` builder, key-capture state machine, and `ControllerState`.
+//
+// Zero hardcoded fake keybinds: `entries` and `known_keys` stay empty
+// (`host_synced = false`) until populated from Marrow's host keybind mirror
+// (or by unit/`SimHost` tests).
+
+/// Modifier mask: no modifier required (matches `content.KEYMOD_*`).
+pub const KEYMOD_NONE: u16 = 0u16
+/// Modifier mask: Shift (`1 << 0`).
+pub const KEYMOD_SHIFT: u16 = 1u16 << 0u16
+/// Modifier mask: Control (`1 << 1`).
+pub const KEYMOD_CTRL: u16 = 1u16 << 1u16
+/// Modifier mask: Alt (`1 << 2`).
+pub const KEYMOD_ALT: u16 = 1u16 << 2u16
+/// Modifier mask: Super / Win / Command (`1 << 3`).
+pub const KEYMOD_SUPER: u16 = 1u16 << 3u16
+/// Bitmask of all valid `KEYMOD_*` flags.
+pub const KEYMOD_ALL: u16 = 0x0Fu16
+
+/// SDL3 USB scancode for `InputConstants.UNKNOWN` (`Type.KEYBOARD`, `0`).
+pub const SDL_KEY_UNKNOWN: i32 = 0i32
+/// SDL3 USB scancode for `InputConstants.KEY_ESCAPE` (`41`).
+pub const SDL_KEY_ESCAPE: i32 = 41i32
+/// SDL3 USB scancode for `InputConstants.KEY_LCONTROL` (`224`).
+pub const SDL_KEY_LCONTROL: i32 = 224i32
+/// SDL3 USB scancode for `InputConstants.KEY_LSHIFT` (`225`).
+pub const SDL_KEY_LSHIFT: i32 = 225i32
+/// SDL3 USB scancode for `InputConstants.KEY_LALT` (`226`).
+pub const SDL_KEY_LALT: i32 = 226i32
+/// SDL3 USB scancode for `InputConstants.KEY_LGUI` (`227`).
+pub const SDL_KEY_LGUI: i32 = 227i32
+/// SDL3 USB scancode for `InputConstants.KEY_RCONTROL` (`228`).
+pub const SDL_KEY_RCONTROL: i32 = 228i32
+/// SDL3 USB scancode for `InputConstants.KEY_RSHIFT` (`229`).
+pub const SDL_KEY_RSHIFT: i32 = 229i32
+/// SDL3 USB scancode for `InputConstants.KEY_RALT` (`230`).
+pub const SDL_KEY_RALT: i32 = 230i32
+/// SDL3 USB scancode for `InputConstants.KEY_RGUI` (`231`).
+pub const SDL_KEY_RGUI: i32 = 231i32
+
+/// SDL3 mouse button constant for `InputConstants.MOUSE_BUTTON_LEFT` (`1`).
+pub const SDL_MOUSE_LEFT: i32 = 1i32
+/// SDL3 mouse button constant for `InputConstants.MOUSE_BUTTON_MIDDLE` (`2`).
+pub const SDL_MOUSE_MIDDLE: i32 = 2i32
+/// SDL3 mouse button constant for `InputConstants.MOUSE_BUTTON_RIGHT` (`3`).
+pub const SDL_MOUSE_RIGHT: i32 = 3i32
+
+/// Focus-request sentinel: no change requested.
+pub const FOCUS_REQ_NONE: u8 = 0u8
+/// Focus-request sentinel: focus the search box on the next `Hud2d` frame.
+pub const FOCUS_REQ_SEARCH: u8 = 1u8
+/// Focus-request sentinel: clear widget focus on the next `Hud2d` frame.
+pub const FOCUS_REQ_BLUR: u8 = 2u8
+
+/// Maximum queued outbound `KeybindMutation` records before dropping excess.
+pub const MAX_PENDING_MUTATIONS: u64 = 256u64
+
+/// Minecraft `26.4.1` `InputConstants.Type` discriminator (SDL3 unified keyboard + mouse).
+@derive(Copy, Eq)
+pub enum KeyType {
+    /// Keyboard key identified by SDL3 USB scancode (`InputConstants.Type.KEYBOARD`).
+    Keyboard
+    /// Mouse button identified by SDL3 button number `1..=32` (`InputConstants.Type.MOUSE`).
+    Mouse
+}
+
+/// Exact `(type, code)` pair matching Minecraft `26.4.1` `InputConstants.Key.equals`.
+///
+/// Pairing `key_type` with `code` prevents false collisions where SDL3 mouse
+/// buttons `4..8` share integer values with `KEY_A..KEY_E` (`4..8`).
+@derive(Copy, Eq)
+pub struct InputKey {
+    /// `Keyboard` or `Mouse`.
+    pub key_type: KeyType
+    /// `InputConstants.Key.getValue()` (`0` with `Keyboard` is `UNKNOWN`).
+    pub code: i32
+}
+
+/// Returns `InputConstants.UNKNOWN` (`Keyboard`, `0`).
+@budget(max_heap_allocs: 0)
+pub fn key_unknown() -> InputKey {
+    InputKey { key_type: .Keyboard, code: SDL_KEY_UNKNOWN }
+}
+
+/// Returns `true` when `k` equals `InputConstants.UNKNOWN`.
+@budget(max_heap_allocs: 0)
+pub fn key_is_unknown(k: InputKey) -> bool {
+    k.key_type == .Keyboard && k.code == SDL_KEY_UNKNOWN
+}
+
+/// Returns the `KEYMOD_*` bit corresponding to a modifier `InputKey`, or `KEYMOD_NONE`.
+@budget(max_heap_allocs: 0)
+pub fn modifier_bit_for_key(k: InputKey) -> u16 {
+    if k.key_type != .Keyboard {
+        return KEYMOD_NONE
+    }
+    if k.code == SDL_KEY_LSHIFT || k.code == SDL_KEY_RSHIFT {
+        KEYMOD_SHIFT
+    } else if k.code == SDL_KEY_LCONTROL || k.code == SDL_KEY_RCONTROL {
+        KEYMOD_CTRL
+    } else if k.code == SDL_KEY_LALT || k.code == SDL_KEY_RALT {
+        KEYMOD_ALT
+    } else if k.code == SDL_KEY_LGUI || k.code == SDL_KEY_RGUI {
+        KEYMOD_SUPER
+    } else {
+        KEYMOD_NONE
+    }
+}
+
+/// Returns `true` when `k` is a Shift, Control, Alt, or Super modifier key.
+@budget(max_heap_allocs: 0)
+pub fn key_is_modifier(k: InputKey) -> bool {
+    modifier_bit_for_key(k) != KEYMOD_NONE
+}
+
+/// Converts a GLFW-order mouse button (`0` left, `1` right, `2` middle, `3..=31` extra)
+/// to an SDL3 `InputConstants.Type.MOUSE` button (`1` left, `2` middle, `3` right, `4..=32`),
+/// or `-1` when out of range.
+@budget(max_heap_allocs: 0)
+pub fn glfw_to_sdl_mouse_button(btn: i32) -> i32 {
+    if btn == 0i32 {
+        SDL_MOUSE_LEFT
+    } else if btn == 1i32 {
+        SDL_MOUSE_RIGHT
+    } else if btn == 2i32 {
+        SDL_MOUSE_MIDDLE
+    } else if btn >= 3i32 && btn <= 31i32 {
+        btn + 1i32
+    } else {
+        -1i32
+    }
+}
+
+/// Keybind activation context matching `content.KEYCTX_*`.
+@derive(Copy, Eq)
+pub enum KeyContext {
+    /// Active only during in-world gameplay (`KEYCTX_INGAME = 0`).
+    InGame
+    /// Active only while a GUI screen is open (`KEYCTX_GUI = 1`).
+    Gui
+    /// Active in both gameplay and GUI (`KEYCTX_UNIVERSAL = 2`, used by vanilla `KeyMapping`).
+    Universal
+    /// Active in any context (`KEYCTX_ANY = 3`).
+    Any
+}
+
+/// Converts a raw `content.KEYCTX_*` byte into `KeyContext` (defaults to `Universal`).
+@budget(max_heap_allocs: 0)
+pub fn key_context_from_u8(v: u8) -> KeyContext {
+    if v == 0u8 {
+        .InGame
+    } else if v == 1u8 {
+        .Gui
+    } else if v == 3u8 {
+        .Any
+    } else {
+        .Universal
+    }
+}
+
+/// Returns `true` when two keybind activation contexts can overlap at runtime.
+@budget(max_heap_allocs: 0)
+pub fn contexts_conflict(a: KeyContext, b: KeyContext) -> bool {
+    if a == .InGame && b == .Gui {
+        return false
+    }
+    if a == .Gui && b == .InGame {
+        return false
+    }
+    true
+}
+
+/// Snapshot of one `KeyMapping` (vanilla or Marrow `TBL_KEYBIND`).
+@derive(Eq)
+pub struct KeybindEntry {
+    /// Stable `xxh64(name_key, 0)` identifier.
+    pub id_hash: u64
+    /// Untranslated binding key (e.g. `"key.jump"`).
+    pub name_key: str
+    /// Localized binding display name (e.g. `"Jump"`).
+    pub display_name: str
+    /// Untranslated category language key (e.g. `"key.category.minecraft.movement"`).
+    pub category_key: str
+    /// Localized category label (e.g. `"Movement"`).
+    pub category_label: str
+    /// Position of the category in `KeyMapping.Category.SORT_ORDER`.
+    pub category_order: u32
+    /// Intra-category `KeyMapping.order` tie-breaker.
+    pub order: i32
+    /// Currently bound key.
+    pub key: InputKey
+    /// Canonical `saveString()` of `key` (e.g. `"key.keyboard.space"`).
+    pub key_name: str
+    /// Localized `getTranslatedKeyMessage()` of `key` (e.g. `"Space"`).
+    pub key_label: str
+    /// Default key from `KeyMapping.getDefaultKey()`.
+    pub default_key: InputKey
+    /// Canonical name of `default_key`.
+    pub default_key_name: str
+    /// Localized label of `default_key`.
+    pub default_key_label: str
+    /// Active modifier mask (`KEYMOD_*`, `0` for vanilla).
+    pub mod_mask: u16
+    /// Default modifier mask (`KEYMOD_*`, `0` for vanilla).
+    pub default_mod_mask: u16
+    /// Activation context (`Universal` for vanilla).
+    pub context: KeyContext
+    /// `true` when registered by a Marrow mod via `TBL_KEYBIND`.
+    pub is_mod_keybind: bool
+    /// `true` when backed by `ToggleKeyMapping`.
+    pub is_toggle: bool
+    /// `true` when modifier-chord capture (press+release) is supported for this binding.
+    pub supports_modifiers: bool
+}
+
+/// Returns `true` when `e` is currently unbound (`InputConstants.UNKNOWN`).
+@budget(max_heap_allocs: 0)
+pub fn entry_is_unbound(e: KeybindEntry) -> bool {
+    key_is_unknown(e.key)
+}
+
+/// Returns `true` when `e` matches its default key and default modifier mask.
+@budget(max_heap_allocs: 0)
+pub fn entry_is_default(e: KeybindEntry) -> bool {
+    e.key == e.default_key && (e.mod_mask & KEYMOD_ALL) == (e.default_mod_mask & KEYMOD_ALL)
+}
+
+/// Returns `true` when `category_key` ends with `".hidden"` (matches upstream `NewKeyBindsList.shouldShow`).
+@budget(max_heap_allocs: 0)
+pub fn is_category_hidden(category_key: str) -> bool {
+    let raw: [u8] = category_key
+    let suf: [u8] = ".hidden"
+    if raw.len() < suf.len() {
+        return false
+    }
+    let off: u64 = raw.len() - suf.len()
+    let i: u64 = 0u64
+    while i < suf.len() {
+        if raw[off + i] != suf[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Compares two `KeybindEntry` values in exact MC `26.4.1` `KeyMapping.compareTo` order.
+@budget(max_heap_allocs: 0)
+pub fn cmp_keybind_vanilla(a: KeybindEntry, b: KeybindEntry) -> Ordering {
+    if a.category_order < b.category_order {
+        return .Less
+    }
+    if a.category_order > b.category_order {
+        return .Greater
+    }
+    let cc: Ordering = cmp_str_bytes(a.category_key, b.category_key)
+    if cc != .Equal {
+        return cc
+    }
+    if a.order < b.order {
+        return .Less
+    }
+    if a.order > b.order {
+        return .Greater
+    }
+    let nc: Ordering = cmp_str_bytes(a.display_name, b.display_name)
+    if nc != .Equal {
+        return nc
+    }
+    cmp_str_bytes(a.name_key, b.name_key)
+}
+
+/// Snapshot of one known `InputConstants.Key` from `InputConstants.Key.NAME_MAP`.
+@derive(Eq)
+pub struct KnownKey {
+    /// `(type, code)` tuple.
+    pub key: InputKey
+    /// Canonical key ID (e.g. `"key.keyboard.g"`).
+    pub name: str
+    /// Localized `getDisplayName()` (e.g. `"G"`).
+    pub display_name: str
+}
+
+/// Returns `true` when `k` may appear in `FreeKeysList` (excludes `UNKNOWN` and `key.keyboard.world*`).
+@budget(max_heap_allocs: 0)
+pub fn is_known_key_eligible_free(k: KnownKey) -> bool {
+    if key_is_unknown(k.key) {
+        return false
+    }
+    let raw: [u8] = k.name
+    let pre: [u8] = "key.keyboard.world"
+    if raw.len() >= pre.len() {
+        let same: bool = true
+        let i: u64 = 0u64
+        while i < pre.len() {
+            if raw[i] != pre[i] {
+                same = false
+                break
+            }
+            i += 1u64
+        }
+        if same {
+            return false
+        }
+    }
+    true
+}
+
+/// Exact upstream `DisplayMode` filter enum.
+@derive(Copy, Eq)
+pub enum DisplayMode {
+    /// Show all visible keybinds.
+    All
+    /// Show only unbound keybinds (`options.showNone`).
+    None
+    /// Show only conflicting keybinds (`options.showConflicts`).
+    Conflicting
+}
+
+/// Exact upstream `SortOrder` enum (5 modes).
+@derive(Copy, Eq)
+pub enum SortOrder {
+    /// Vanilla category/order grouping (`options.sortNone`).
+    None
+    /// Binding display name ascending (`options.sortAZ`).
+    Az
+    /// Binding display name descending (`options.sortZA`).
+    Za
+    /// Bound key label ascending, then binding name ascending (`options.sortKeyAZ`).
+    KeyAz
+    /// Bound key label descending, then binding name descending (`options.sortKeyZA`).
+    KeyZa
+}
+
+/// Advances `order` cyclically through all 5 upstream `SortOrder` values.
+@budget(max_heap_allocs: 0)
+pub fn sort_order_cycle(order: SortOrder) -> SortOrder {
+    match order {
+        .None => .Az,
+        .Az => .Za,
+        .Za => .KeyAz,
+        .KeyAz => .KeyZa,
+        .KeyZa => .None,
+    }
+}
+
+/// Compares two `KeybindEntry` values according to `order` (zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn cmp_keybind_by_order(a: KeybindEntry, b: KeybindEntry, order: SortOrder) -> Ordering {
+    match order {
+        .None => .Equal,
+        .Az => cmp_str_bytes(a.display_name, b.display_name),
+        .Za => cmp_str_bytes(b.display_name, a.display_name),
+        .KeyAz => {
+            let kc: Ordering = cmp_str_bytes(a.key_label, b.key_label)
+            if kc != .Equal { kc } else { cmp_str_bytes(a.display_name, b.display_name) }
+        },
+        .KeyZa => {
+            let kc: Ordering = cmp_str_bytes(b.key_label, a.key_label)
+            if kc != .Equal { kc } else { cmp_str_bytes(b.display_name, a.display_name) }
+        },
+    }
+}
+
+/// Conflict severity between two keybinds.
+@derive(Copy, Eq)
+pub enum ConflictKind {
+    /// No conflict.
+    None
+    /// Modifier-overlap conflict (same key and overlapping context, distinct overlapping `mod_mask`).
+    ModifierConflict
+    /// Exact same `(type, code, mod_mask)` in overlapping contexts (`KeyMapping.same`).
+    SameKey
+}
+
+/// Classifies the conflict between two distinct `KeybindEntry` records (zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn classify_pair_conflict(a: KeybindEntry, b: KeybindEntry) -> ConflictKind {
+    if entry_is_unbound(a) || entry_is_unbound(b) {
+        return .None
+    }
+    if a.key != b.key {
+        return .None
+    }
+    if !contexts_conflict(a.context, b.context) {
+        return .None
+    }
+    let ma: u16 = a.mod_mask & KEYMOD_ALL
+    let mb: u16 = b.mod_mask & KEYMOD_ALL
+    if ma == mb {
+        .SameKey
+    } else if (ma & mb) == ma || (ma & mb) == mb {
+        .ModifierConflict
+    } else {
+        .None
+    }
+}
+
+/// Compressed-sparse-row (CSR) conflict adjacency table over `ControllerState.entries`.
+pub struct ConflictMatrix {
+    /// Row start offsets of length `entry_count + 1` (empty when `entry_count == 0`).
+    pub offsets: Vec<u32>
+    /// Flat list of conflicting peer indices into `entries`.
+    pub peers: Vec<u32>
+    /// Highest `ConflictKind` per entry index.
+    pub kinds: Vec<ConflictKind>
+}
+
+/// Constructs an empty `ConflictMatrix`.
+pub fn conflict_matrix_new() -> ConflictMatrix {
+    ConflictMatrix {
+        offsets: Vec.new<u32>()
+        peers: Vec.new<u32>()
+        kinds: Vec.new<ConflictKind>()
+    }
+}
+
+/// Recomputes `cm` over `entries` in CSR form (checks all entries including `.hidden` categories).
+pub fn conflict_matrix_rebuild(mut cm: ConflictMatrix, entries: [KeybindEntry]) {
+    cm.offsets.clear()
+    cm.peers.clear()
+    cm.kinds.clear()
+    let n: u64 = entries.len()
+    if n == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < n {
+        cm.offsets.push(cm.peers.len().to_u32())
+        let best: ConflictKind = .None
+        if !entry_is_unbound(entries[i]) {
+            let j: u64 = 0u64
+            while j < n {
+                if i != j {
+                    let ck: ConflictKind = classify_pair_conflict(entries[i], entries[j])
+                    if ck != .None {
+                        cm.peers.push(j.to_u32())
+                        if ck == .SameKey || best == .None {
+                            best = ck
+                        }
+                    }
+                }
+                j += 1u64
+            }
+        }
+        cm.kinds.push(best)
+        i += 1u64
+    }
+    cm.offsets.push(cm.peers.len().to_u32())
+}
+
+/// Zero-allocation CSR conflict computation into caller-owned slices.
+///
+/// Writes `n + 1` offsets into `offsets_out`, `n` kinds into `kinds_out`, and up to
+/// `peers_out.len()` peer indices into `peers_out`. Returns total peer edges written.
+@budget(max_heap_allocs: 0)
+pub fn compute_conflicts_into(
+    entries: [KeybindEntry],
+    mut offsets_out: [u32],
+    mut peers_out: [u32],
+    mut kinds_out: [ConflictKind],
+) -> u32 {
+    let n: u64 = entries.len()
+    if offsets_out.len() < n + 1u64 || kinds_out.len() < n {
+        return 0u32
+    }
+    let pcount: u64 = 0u64
+    let pcap: u64 = peers_out.len()
+    let i: u64 = 0u64
+    while i < n {
+        offsets_out[i] = pcount.to_u32()
+        let best: ConflictKind = .None
+        if !entry_is_unbound(entries[i]) {
+            let j: u64 = 0u64
+            while j < n {
+                if i != j {
+                    let ck: ConflictKind = classify_pair_conflict(entries[i], entries[j])
+                    if ck != .None {
+                        if pcount < pcap {
+                            peers_out[pcount] = j.to_u32()
+                            pcount += 1u64
+                        }
+                        if ck == .SameKey || best == .None {
+                            best = ck
+                        }
+                    }
+                }
+                j += 1u64
+            }
+        }
+        kinds_out[i] = best
+        i += 1u64
+    }
+    offsets_out[n] = pcount.to_u32()
+    pcount.to_u32()
+}
+
+/// Returns the `ConflictKind` for entry `idx` (`.None` when out of bounds).
+@budget(max_heap_allocs: 0)
+pub fn conflict_kind_of(cm: ConflictMatrix, idx: u64) -> ConflictKind {
+    if idx < cm.kinds.len() { cm.kinds[idx] } else { .None }
+}
+
+/// Returns `true` when entry `idx` conflicts with at least one other binding.
+@budget(max_heap_allocs: 0)
+pub fn conflict_has(cm: ConflictMatrix, idx: u64) -> bool {
+    conflict_kind_of(cm, idx) != .None
+}
+
+/// Returns the number of conflicting peers recorded for entry `idx`.
+@budget(max_heap_allocs: 0)
+pub fn conflict_count(cm: ConflictMatrix, idx: u64) -> u32 {
+    if idx + 1u64 >= cm.offsets.len() {
+        return 0u32
+    }
+    let lo: u32 = cm.offsets[idx]
+    let hi: u32 = cm.offsets[idx + 1u64]
+    if hi > lo { hi - lo } else { 0u32 }
+}
+
+/// Returns the `k`-th conflicting peer index for entry `idx`, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn conflict_peer(cm: ConflictMatrix, idx: u64, k: u32) -> Option<u32> {
+    if idx + 1u64 >= cm.offsets.len() {
+        return .None
+    }
+    let lo: u64 = cm.offsets[idx].to_u64()
+    let hi: u64 = cm.offsets[idx + 1u64].to_u64()
+    let at: u64 = lo + k.to_u64()
+    if at < hi && at < cm.peers.len() { .Some(cm.peers[at]) } else { .None }
+}
+
+/// One renderable row inside the scrollable list well.
+@derive(Copy, Eq)
+pub enum ListRow {
+    /// Centered category header referencing the first entry in that category.
+    CategoryHeader { entry_idx: u32 }
+    /// Editable keybind row referencing `entries[entry_idx]`.
+    KeyRow { entry_idx: u32 }
+    /// Centered `Available Keys` header in `FreeKeysList` mode.
+    FreeHeader
+    /// Unbound known key row referencing `known_keys[known_idx]`.
+    FreeKeyRow { known_idx: u32 }
+}
+
+/// Outbound keybind mutation to be drained into Marrow's `InputWrite` keybind API.
+@derive(Copy, Eq)
+pub enum KeybindMutation {
+    /// Bind `id_hash` to `(key, mod_mask)` and call `KeyMapping.resetMapping()`.
+    SetKey { id_hash: u64, key: InputKey, mod_mask: u16 }
+    /// Reset `id_hash` to its default key/modifiers and call `KeyMapping.resetMapping()`.
+    ResetOne { id_hash: u64 }
+    /// Reset every `KeyMapping` to its default and call `KeyMapping.resetMapping()`.
+    ResetAll
+    /// Persist `Options.save()` to `options.txt`.
+    SaveOptions
+}
+
+/// In-progress keybind capture state (supports both immediate vanilla and modifier-chord capture).
+@derive(Copy, Eq)
+pub struct CaptureState {
+    /// Index into `ControllerState.entries` currently awaiting input, or `-1`.
+    pub selected_idx: i32
+    /// Most recent modifier key pressed during chord capture.
+    pub last_modifier: InputKey
+    /// Most recent non-modifier key pressed during chord capture.
+    pub last_key: InputKey
+    /// `true` while `last_modifier` is still held down.
+    pub modifier_held: bool
+    /// `true` while `last_key` is still held down.
+    pub key_held: bool
+    /// Monotonic timestamp (ms) of the last completed key capture (matches `lastKeySelection`).
+    pub last_selection_ms: u64
+}
+
+/// Returns an idle `CaptureState`.
+@budget(max_heap_allocs: 0)
+pub fn capture_state_idle() -> CaptureState {
+    CaptureState {
+        selected_idx: -1i32
+        last_modifier: key_unknown()
+        last_key: key_unknown()
+        modifier_held: false
+        key_held: false
+        last_selection_ms: 0u64
+    }
+}
+
+/// Outcome of feeding a raw key or mouse-button event into `ControllerState`.
+@derive(Copy, Eq)
+pub enum CaptureOutcome {
+    /// Not currently capturing; caller should handle the event normally.
+    Ignored
+    /// Event consumed; still waiting (for example modifier held or `UNKNOWN` key ignored).
+    Pending
+    /// Event consumed and binding updated (or unbound on `Escape`).
+    Committed
+}
+
+/// Complete, session-only state of the Controlling `Key Binds` screen.
+pub struct ControllerState {
+    /// `true` once populated from the host's `Options.keyMappings` and `InputConstants` mirror.
+    pub host_synced: bool
+    /// Last observed host keybind mirror revision (`0` when unsynced).
+    pub host_revision: u64
+    /// All `KeyMapping` entries sorted in vanilla `KeyMapping.compareTo` order.
+    pub entries: Vec<KeybindEntry>
+    /// All known `InputConstants.Key` entries sorted by `display_name`, then `name`.
+    pub known_keys: Vec<KnownKey>
+    /// Indices into `known_keys` that are eligible and currently unbound.
+    pub free_indices: Vec<u32>
+    /// Unfiltered list of `CategoryHeader` and non-hidden `KeyRow` entries.
+    pub all_key_rows: Vec<ListRow>
+    /// Currently filtered and sorted rows rendered in the list well.
+    pub visible_rows: Vec<ListRow>
+    /// CSR conflict matrix over `entries`.
+    pub conflicts: ConflictMatrix
+    /// Current search bar UTF-8 text.
+    pub search_text: str
+    /// Current search bar caret byte offset (defaults to `search_text.len()` until SDK exposes caret).
+    pub search_cursor: u32
+    /// `true` while the search box held focus on the most recent frame.
+    pub search_focused: bool
+    /// Pending focus change (`FOCUS_REQ_*`) applied at the start of the next `Hud2d` frame.
+    pub focus_request: u8
+    /// Reusable zero-allocation Searchables scratch buffer.
+    pub search_scratch: SearchScratch
+    /// Autocomplete dropdown state.
+    pub autocomplete: AutoCompleteState
+    /// Active `DisplayMode` filter.
+    pub display_mode: DisplayMode
+    /// Active `SortOrder`.
+    pub sort_order: SortOrder
+    /// `true` when viewing `FreeKeysList` (`Available Keys`).
+    pub show_free: bool
+    /// `true` after the first click on `Reset Keys` (shows `Confirm?`).
+    pub confirming_reset: bool
+    /// Active key-capture state.
+    pub capture: CaptureState
+    /// Current vertical scroll offset of the list well in logical pixels.
+    pub scroll_y: f32
+    /// `true` when the next `Hud2d` frame must reset `Ui.set_scroll_offset` to `0.0`.
+    pub reset_scroll_pending: bool
+    /// `true` when at least one binding changed since the last `SaveOptions` mutation.
+    pub dirty_options: bool
+    /// `true` when a key/mouse capture consumed a click and the next `Hud2d` frame should skip button clicks.
+    pub suppress_frame_click: bool
+    /// FIFO queue of pending host keybind mutations.
+    pub pending_mutations: Vec<KeybindMutation>
+}
+
+/// Constructs a fresh, unsynced `ControllerState`.
+pub fn controller_new() -> ControllerState {
+    let cs: ControllerState = ControllerState {
+        host_synced: false
+        host_revision: 0u64
+        entries: Vec.new<KeybindEntry>()
+        known_keys: Vec.new<KnownKey>()
+        free_indices: Vec.new<u32>()
+        all_key_rows: Vec.new<ListRow>()
+        visible_rows: Vec.new<ListRow>()
+        conflicts: conflict_matrix_new()
+        search_text: ""
+        search_cursor: 0u32
+        search_focused: false
+        focus_request: FOCUS_REQ_NONE
+        search_scratch: search_scratch_new()
+        autocomplete: autocomplete_new()
+        display_mode: .All
+        sort_order: .None
+        show_free: false
+        confirming_reset: false
+        capture: capture_state_idle()
+        scroll_y: 0.0f32
+        reset_scroll_pending: false
+        dirty_options: false
+        suppress_frame_click: false
+        pending_mutations: Vec.new<KeybindMutation>()
+    }
+    cs
+}
+
+priv fn push_mutation(mut cs: ControllerState, m: KeybindMutation) {
+    if cs.pending_mutations.len() < MAX_PENDING_MUTATIONS {
+        cs.pending_mutations.push(m)
+    }
+}
+
+/// Returns `true` when at least one binding in `entries` is not at its default (matches `canReset()`).
+@budget(max_heap_allocs: 0)
+pub fn ctrl_can_reset(cs: ControllerState) -> bool {
+    let i: u64 = 0u64
+    while i < cs.entries.len() {
+        if !entry_is_default(cs.entries[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when the `Reset Keys` footer button is enabled (`!show_free && can_reset()`).
+@budget(max_heap_allocs: 0)
+pub fn ctrl_reset_button_enabled(cs: ControllerState) -> bool {
+    !cs.show_free && ctrl_can_reset(cs)
+}
+
+/// Returns `true` when `Sort`, `Show Unbound`, and `Show Conflicts` buttons are enabled (`!show_free`).
+@budget(max_heap_allocs: 0)
+pub fn ctrl_filter_buttons_enabled(cs: ControllerState) -> bool {
+    !cs.show_free
+}
+
+/// Returns `true` when `cs` is currently waiting for a key or mouse button to bind.
+@budget(max_heap_allocs: 0)
+pub fn ctrl_is_capturing(cs: ControllerState) -> bool {
+    cs.capture.selected_idx >= 0i32 && cs.capture.selected_idx.to_u64() < cs.entries.len()
+}
+
+/// Zero-allocation filter + stable insertion sort of non-hidden keybind indices into `out`.
+///
+/// Returns the number of matching indices written (capped at `out.len()`).
+@budget(max_heap_allocs: 0)
+pub fn filter_key_indices_into(
+    entries: [KeybindEntry],
+    conflicts: ConflictMatrix,
+    query: str,
+    sc: SearchScratch,
+    mode: DisplayMode,
+    order: SortOrder,
+    mut out: [u32],
+) -> u32 {
+    let cap: u64 = out.len()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() && count < cap {
+        let e: KeybindEntry = entries[i]
+        if !is_category_hidden(e.category_key) {
+            let mode_ok: bool = match mode {
+                .All => true,
+                .None => entry_is_unbound(e),
+                .Conflicting => conflict_has(conflicts, i),
+            }
+            if mode_ok {
+                let has_key: bool = !entry_is_unbound(e)
+                if query_matches_fields(query, sc, true, e.display_name, true, e.category_label, has_key, e.key_label) {
+                    out[count] = i.to_u32()
+                    count += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    if order != .None && count > 1u64 {
+        let si: u64 = 1u64
+        while si < count {
+            let cur_idx: u32 = out[si]
+            let j: u64 = si
+            while j > 0u64 {
+                let prev_idx: u32 = out[j - 1u64]
+                if cmp_keybind_by_order(entries[prev_idx.to_u64()], entries[cur_idx.to_u64()], order) == .Greater {
+                    out[j] = prev_idx
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+            out[j] = cur_idx
+            si += 1u64
+        }
+    }
+    count.to_u32()
+}
+
+/// Rebuilds `all_key_rows` (with category headers, skipping `.hidden` categories).
+priv fn rebuild_all_key_rows(mut cs: ControllerState) {
+    cs.all_key_rows.clear()
+    let has_last: bool = false
+    let last_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cs.entries.len() {
+        let hidden: bool = is_category_hidden(cs.entries[i].category_key)
+        let new_cat: bool = !has_last || cs.entries[i].category_key != cs.entries[last_idx].category_key
+        if new_cat {
+            has_last = true
+            last_idx = i
+            if !hidden {
+                cs.all_key_rows.push(.CategoryHeader { entry_idx: i.to_u32() })
+            }
+        }
+        if !hidden {
+            cs.all_key_rows.push(.KeyRow { entry_idx: i.to_u32() })
+        }
+        i += 1u64
+    }
+}
+
+/// Recalculates `free_indices` from `known_keys` and currently bound `entries`
+/// (matches upstream `FreeKeysList.recalculate`).
+pub fn ctrl_recalculate_free_keys(mut cs: ControllerState) {
+    cs.free_indices.clear()
+    let i: u64 = 0u64
+    while i < cs.known_keys.len() {
+        if is_known_key_eligible_free(cs.known_keys[i]) {
+            let kk: InputKey = cs.known_keys[i].key
+            let bound: bool = false
+            let j: u64 = 0u64
+            while j < cs.entries.len() {
+                if cs.entries[j].key == kk {
+                    bound = true
+                    break
+                }
+                j += 1u64
+            }
+            if !bound {
+                cs.free_indices.push(i.to_u32())
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Replaces the catalog from a host snapshot, sorts in vanilla order, rebuilds
+/// conflicts and free keys, and refreshes `visible_rows` and autocomplete.
+pub fn ctrl_load_catalog(
+    mut cs: ControllerState,
+    revision: u64,
+    move entries: Vec<KeybindEntry>,
+    move known_keys: Vec<KnownKey>,
+) {
+    // Preserve selected binding across catalog refresh by id_hash if still present.
+    let prev_sel_hash: Option<u64> = if ctrl_is_capturing(cs) {
+        .Some(cs.entries[cs.capture.selected_idx.to_u64()].id_hash)
+    } else {
+        .None
+    }
+    cs.entries = move entries
+    cs.entries.sort_by(|a: KeybindEntry, b: KeybindEntry| -> Ordering { cmp_keybind_vanilla(a, b) })
+    cs.known_keys = move known_keys
+    cs.known_keys.sort_by(|a: KnownKey, b: KnownKey| -> Ordering {
+        let dc: Ordering = cmp_str_bytes(a.display_name, b.display_name)
+        if dc != .Equal { dc } else { cmp_str_bytes(a.name, b.name) }
+    })
+    cs.host_synced = true
+    cs.host_revision = revision
+
+    cs.capture.selected_idx = -1i32
+    if prev_sel_hash is .Some(h) {
+        let i: u64 = 0u64
+        while i < cs.entries.len() {
+            if cs.entries[i].id_hash == h {
+                cs.capture.selected_idx = i.to_i32()
+                break
+            }
+            i += 1u64
+        }
+    }
+
+    conflict_matrix_rebuild(mut cs.conflicts, cs.entries)
+    rebuild_all_key_rows(mut cs)
+    ctrl_recalculate_free_keys(mut cs)
+    if !ctrl_can_reset(cs) {
+        cs.confirming_reset = false
+    }
+    let keep_scroll: f32 = cs.scroll_y
+    ctrl_filter_keys(mut cs)
+    cs.scroll_y = keep_scroll
+    cs.reset_scroll_pending = false
+    ctrl_refresh_suggestions(mut cs)
+}
+
+/// Resets transient UI state when opening the Controlling screen (matches `NewKeyBindsScreen.init`).
+pub fn ctrl_on_open(mut cs: ControllerState) {
+    cs.search_text = ""
+    cs.search_cursor = 0u32
+    cs.search_focused = false
+    cs.focus_request = FOCUS_REQ_SEARCH
+    cs.display_mode = .All
+    cs.sort_order = .None
+    cs.show_free = false
+    cs.confirming_reset = false
+    cs.capture = capture_state_idle()
+    cs.scroll_y = 0.0f32
+    cs.reset_scroll_pending = true
+    cs.suppress_frame_click = false
+    cs.autocomplete.has_last_mouse = false
+    ctrl_filter_keys(mut cs)
+    ctrl_refresh_suggestions(mut cs)
+}
+
+/// Clears transient capture/focus state when closing the screen and queues `SaveOptions` if dirty.
+pub fn ctrl_on_close(mut cs: ControllerState) {
+    cs.capture = capture_state_idle()
+    cs.search_focused = false
+    cs.focus_request = FOCUS_REQ_BLUR
+    cs.confirming_reset = false
+    cs.suppress_frame_click = false
+    if cs.dirty_options {
+        push_mutation(mut cs, .SaveOptions)
+        cs.dirty_options = false
+    }
+}
+
+/// Re-parses `search_text` and recomputes `visible_rows`, resetting scroll to `0`
+/// (matches upstream `NewKeyBindsScreen.filterKeys`).
+pub fn ctrl_filter_keys(mut cs: ControllerState) {
+    parse_query(cs.search_text, mut cs.search_scratch)
+    cs.visible_rows.clear()
+    cs.scroll_y = 0.0f32
+    cs.reset_scroll_pending = true
+
+    if cs.show_free {
+        if cs.search_text.is_empty() {
+            cs.visible_rows.push(.FreeHeader)
+            let i: u64 = 0u64
+            while i < cs.free_indices.len() {
+                cs.visible_rows.push(.FreeKeyRow { known_idx: cs.free_indices[i] })
+                i += 1u64
+            }
+            return
+        }
+        let i: u64 = 0u64
+        while i < cs.free_indices.len() {
+            let ki: u32 = cs.free_indices[i]
+            let kk: KnownKey = cs.known_keys[ki.to_u64()]
+            if query_matches_fields(cs.search_text, cs.search_scratch, true, kk.name, false, "", false, "") {
+                cs.visible_rows.push(.FreeKeyRow { known_idx: ki })
+            }
+            i += 1u64
+        }
+        return
+    }
+
+    if cs.search_text.is_empty() && cs.display_mode == .All && cs.sort_order == .None {
+        let i: u64 = 0u64
+        while i < cs.all_key_rows.len() {
+            cs.visible_rows.push(cs.all_key_rows[i])
+            i += 1u64
+        }
+        return
+    }
+
+    let i: u64 = 0u64
+    while i < cs.entries.len() {
+        let e: KeybindEntry = cs.entries[i]
+        if !is_category_hidden(e.category_key) {
+            let mode_ok: bool = match cs.display_mode {
+                .All => true,
+                .None => entry_is_unbound(e),
+                .Conflicting => conflict_has(cs.conflicts, i),
+            }
+            if mode_ok {
+                let has_key: bool = !entry_is_unbound(e)
+                if query_matches_fields(
+                    cs.search_text,
+                    cs.search_scratch,
+                    true,
+                    e.display_name,
+                    true,
+                    e.category_label,
+                    has_key,
+                    e.key_label,
+                ) {
+                    cs.visible_rows.push(.KeyRow { entry_idx: i.to_u32() })
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Stable insertion sort matching upstream `list.sort(sortOrder)` (typical N is 50..300).
+    let order: SortOrder = cs.sort_order
+    let vn: u64 = cs.visible_rows.len()
+    if order != .None && vn > 1u64 {
+        let si: u64 = 1u64
+        while si < vn {
+            let cur_row: ListRow = cs.visible_rows[si]
+            let .KeyRow { entry_idx: cur_i } = cur_row else {
+                si += 1u64
+                continue
+            }
+            let j: u64 = si
+            while j > 0u64 {
+                let prev_row: ListRow = cs.visible_rows[j - 1u64]
+                let .KeyRow { entry_idx: prev_i } = prev_row else {
+                    break
+                }
+                if cmp_keybind_by_order(cs.entries[prev_i.to_u64()], cs.entries[cur_i.to_u64()], order) == .Greater {
+                    cs.visible_rows[j] = prev_row
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+            cs.visible_rows[j] = cur_row
+            si += 1u64
+        }
+    }
+}
+
+priv fn push_comp_suggestion_if_match(
+    mut ac: AutoCompleteState,
+    comp: str,
+    q: [u8],
+    ps: u64,
+    pe: u64,
+    rep_start: u32,
+    rep_end: u32,
+) {
+    if starts_with_ci_slice(comp, q, ps, pe) {
+        ac.suggestions.push(CompletionSuggestion {
+            suggestion: comp.clone()
+            display: comp.clone()
+            suffix: ":"
+            rep_start
+            rep_end
+        })
+    }
+}
+
+/// Rebuilds `cs.autocomplete.suggestions` for `(cs.search_text, cs.search_cursor)`
+/// (matches upstream `SearchableType.getSuggestionsFor` and `AutoComplete.accept`).
+pub fn ctrl_refresh_suggestions(mut cs: ControllerState) {
+    parse_query(cs.search_text, mut cs.search_scratch)
+    ac_clear(mut cs.autocomplete)
+    let target: CompletionTarget = completion_target_at(cs.search_text, cs.search_scratch, cs.search_cursor)
+    let q: [u8] = cs.search_text
+
+    match target {
+        .None => {},
+        .Component { prefix_start, prefix_end, rep_start, rep_end } => {
+            let ps: u64 = prefix_start.to_u64()
+            let pe: u64 = prefix_end.to_u64()
+            // Sorted in natural order: category, key, name.
+            push_comp_suggestion_if_match(mut cs.autocomplete, "category", q, ps, pe, rep_start, rep_end)
+            push_comp_suggestion_if_match(mut cs.autocomplete, "key", q, ps, pe, rep_start, rep_end)
+            push_comp_suggestion_if_match(mut cs.autocomplete, "name", q, ps, pe, rep_start, rep_end)
+        },
+        .Term { field, comp_start: _, comp_end: _, prefix_start, prefix_end, rep_start, rep_end } => {
+            let ps: u64 = prefix_start.to_u64()
+            let pe: u64 = prefix_end.to_u64()
+            let comp_name: str = search_field_name(field)
+            if comp_name.is_empty() {
+                return
+            }
+            let vals: Vec<str> = Vec.new<str>()
+            if cs.show_free {
+                if field == .Name {
+                    let i: u64 = 0u64
+                    while i < cs.free_indices.len() {
+                        let ki: u64 = cs.free_indices[i].to_u64()
+                        let v: str = cs.known_keys[ki].name
+                        if is_valid_suggestion(v) && starts_with_ci_slice(v, q, ps, pe) {
+                            vals.push(v.clone())
+                        }
+                        i += 1u64
+                    }
+                }
+            } else {
+                let i: u64 = 0u64
+                while i < cs.entries.len() {
+                    let e: KeybindEntry = cs.entries[i]
+                    if !is_category_hidden(e.category_key) {
+                        match field {
+                            .Category => {
+                                if is_valid_suggestion(e.category_label) && starts_with_ci_slice(e.category_label, q, ps, pe) {
+                                    vals.push(e.category_label.clone())
+                                }
+                            },
+                            .Key => {
+                                if !entry_is_unbound(e) && is_valid_suggestion(e.key_label) && starts_with_ci_slice(e.key_label, q, ps, pe) {
+                                    vals.push(e.key_label.clone())
+                                }
+                            },
+                            .Name => {
+                                if is_valid_suggestion(e.display_name) && starts_with_ci_slice(e.display_name, q, ps, pe) {
+                                    vals.push(e.display_name.clone())
+                                }
+                            },
+                            .Unknown => {},
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+            // Sort unquoted values in natural order BEFORE quoting (matches SearchableType.getSuggestionsForTerm!).
+            vals.sort_by(|a: str, b: str| -> Ordering { cmp_str_bytes(a, b) })
+            let vi: u64 = 0u64
+            while vi < vals.len() && cs.autocomplete.suggestions.len() < MAX_SUGGESTIONS_TOTAL {
+                if vi == 0u64 || vals[vi] != vals[vi - 1u64] {
+                    let quoted: str = quote_suggestion(vals[vi])
+                    let full: str = "${comp_name}:${quoted}"
+                    cs.autocomplete.suggestions.push(CompletionSuggestion {
+                        suggestion: move full
+                        display: move quoted
+                        suffix: " "
+                        rep_start
+                        rep_end
+                    })
+                }
+                vi += 1u64
+            }
+        },
+    }
+
+    if !cs.autocomplete.suggestions.is_empty() {
+        cs.autocomplete.selected_index = 0i32
+    }
+}
+
+/// Updates the search text and cursor offset, re-filtering rows and refreshing suggestions.
+pub fn ctrl_set_search(mut cs: ControllerState, text: str, cursor_byte: u32) {
+    let raw: [u8] = text
+    let max_b: u64 = MAX_QUERY_BYTES.to_u64()
+    let clamped: str = if raw.len() > max_b {
+        let end: u64 = floor_utf8_boundary(raw, max_b)
+        try { std.text.from_utf8_slice(raw[0u64..end])? } catch { std.Malformed { .. } => "" }
+    } else {
+        text.clone()
+    }
+    let cur: u64 = floor_utf8_boundary(clamped, cursor_byte.to_u64())
+    let text_changed: bool = clamped != cs.search_text
+    let cur_changed: bool = cur.to_u32() != cs.search_cursor
+    cs.search_text = move clamped
+    cs.search_cursor = cur.to_u32()
+    if text_changed {
+        ctrl_filter_keys(mut cs)
+    }
+    if text_changed || cur_changed {
+        ctrl_refresh_suggestions(mut cs)
+    }
+}
+
+/// Clears the search text (right-click or quick-clear button) and keeps suggestions fresh.
+pub fn ctrl_clear_search(mut cs: ControllerState) {
+    ctrl_set_search(mut cs, "", 0u32)
+}
+
+/// Inserts the suggestion at global index `idx` into `search_text`, returning `true` when applied.
+pub fn ctrl_accept_suggestion_at(mut cs: ControllerState, idx: u64) -> bool {
+    if idx >= cs.autocomplete.suggestions.len() {
+        return false
+    }
+    let (next_text, next_cur): (str, u32) = apply_suggestion(cs.search_text, cs.autocomplete.suggestions[idx])
+    cs.search_text = move next_text
+    cs.search_cursor = next_cur
+    cs.focus_request = FOCUS_REQ_SEARCH
+    ctrl_filter_keys(mut cs)
+    ctrl_refresh_suggestions(mut cs)
+    true
+}
+
+/// Inserts the currently selected autocomplete suggestion, returning `true` when applied.
+pub fn ctrl_accept_selected_suggestion(mut cs: ControllerState) -> bool {
+    let .Some(idx) = ac_selected_global(cs.autocomplete) else {
+        return false
+    }
+    ctrl_accept_suggestion_at(mut cs, idx)
+}
+
+/// Handles clicking the `Show Unbound` / `Show All` button (matches `PRESS_NONE`).
+pub fn ctrl_press_show_none(mut cs: ControllerState) {
+    if cs.show_free {
+        return
+    }
+    cs.display_mode = if cs.display_mode == .None { .All } else { .None }
+    ctrl_filter_keys(mut cs)
+}
+
+/// Handles clicking the `Show Conflicts` / `Show All` button (matches `PRESS_CONFLICTING`).
+pub fn ctrl_press_show_conflicting(mut cs: ControllerState) {
+    if cs.show_free {
+        return
+    }
+    cs.display_mode = if cs.display_mode == .Conflicting { .All } else { .Conflicting }
+    ctrl_filter_keys(mut cs)
+}
+
+/// Handles clicking the `Sort: ...` button (matches `PRESS_SORT`).
+pub fn ctrl_press_sort(mut cs: ControllerState) {
+    if cs.show_free {
+        return
+    }
+    cs.sort_order = sort_order_cycle(cs.sort_order)
+    ctrl_filter_keys(mut cs)
+}
+
+/// Handles clicking the `Toggle Free` button (matches `PRESS_FREE`).
+pub fn ctrl_press_toggle_free(mut cs: ControllerState) {
+    cs.capture = capture_state_idle()
+    cs.show_free = !cs.show_free
+    if cs.show_free {
+        ctrl_recalculate_free_keys(mut cs)
+    }
+    cs.focus_request = FOCUS_REQ_BLUR
+    cs.search_focused = false
+    ctrl_filter_keys(mut cs)
+    ctrl_refresh_suggestions(mut cs)
+}
+
+/// Begins capturing a new key/mouse button for `entries[entry_idx]`, blurring the search box.
+pub fn ctrl_begin_capture(mut cs: ControllerState, entry_idx: u32) -> bool {
+    if cs.show_free || entry_idx.to_u64() >= cs.entries.len() {
+        return false
+    }
+    cs.capture = CaptureState {
+        selected_idx: entry_idx.to_i32()
+        last_modifier: key_unknown()
+        last_key: key_unknown()
+        modifier_held: false
+        key_held: false
+        last_selection_ms: cs.capture.last_selection_ms
+    }
+    cs.search_focused = false
+    cs.focus_request = FOCUS_REQ_BLUR
+    true
+}
+
+priv fn lookup_key_strings(cs: ControllerState, key: InputKey, unbound_label: str) -> (str, str) {
+    if key_is_unknown(key) {
+        return ("key.keyboard.unknown", unbound_label.clone())
+    }
+    let i: u64 = 0u64
+    while i < cs.known_keys.len() {
+        if cs.known_keys[i].key == key {
+            return (cs.known_keys[i].name.clone(), cs.known_keys[i].display_name.clone())
+        }
+        i += 1u64
+    }
+    match key.key_type {
+        .Keyboard => ("key.keyboard.${key.code}", "Key ${key.code}"),
+        .Mouse => ("key.mouse.${key.code}", "Button ${key.code}"),
+    }
+}
+
+priv fn format_mod_label(base: str, mod_mask: u16) -> str {
+    let m: u16 = mod_mask & KEYMOD_ALL
+    if m == KEYMOD_NONE {
+        return base.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 32u64)
+    if (m & KEYMOD_CTRL) != 0u16 {
+        out.push_str("CTRL + ")
+    }
+    if (m & KEYMOD_SHIFT) != 0u16 {
+        out.push_str("SHIFT + ")
+    }
+    if (m & KEYMOD_ALT) != 0u16 {
+        out.push_str("ALT + ")
+    }
+    if (m & KEYMOD_SUPER) != 0u16 {
+        out.push_str("SUPER + ")
+    }
+    out.push_str(base)
+    try { out.to_str()? } catch { std.Malformed { .. } => base.clone() }
+}
+
+priv fn commit_binding_change(
+    mut cs: ControllerState,
+    idx: u64,
+    key: InputKey,
+    mod_mask: u16,
+    now_ms: u64,
+    unbound_label: str,
+) {
+    let eff_mod: u16 = if key_is_unknown(key) || !cs.entries[idx].supports_modifiers {
+        KEYMOD_NONE
+    } else {
+        mod_mask & KEYMOD_ALL
+    }
+    let (kname, klabel_raw): (str, str) = lookup_key_strings(cs, key, unbound_label)
+    let klabel: str = format_mod_label(klabel_raw, eff_mod)
+    let id_hash: u64 = cs.entries[idx].id_hash
+    cs.entries[idx].key = key
+    cs.entries[idx].key_name = move kname
+    cs.entries[idx].key_label = move klabel
+    cs.entries[idx].mod_mask = eff_mod
+    cs.capture = CaptureState {
+        selected_idx: -1i32
+        last_modifier: key_unknown()
+        last_key: key_unknown()
+        modifier_held: false
+        key_held: false
+        last_selection_ms: now_ms
+    }
+    cs.dirty_options = true
+    push_mutation(mut cs, .SetKey { id_hash, key, mod_mask: eff_mod })
+    push_mutation(mut cs, .SaveOptions)
+    cs.dirty_options = false
+    conflict_matrix_rebuild(mut cs.conflicts, cs.entries)
+    ctrl_recalculate_free_keys(mut cs)
+    if !ctrl_can_reset(cs) {
+        cs.confirming_reset = false
+    }
+    // Keep current visible list order (matching vanilla/upstream resetMappingAndUpdateButtons)
+    // so a freshly rebound row does not jump away under the player's cursor; refresh suggestions.
+    ctrl_refresh_suggestions(mut cs)
+}
+
+/// Feeds a keyboard key-press (SDL3 scancode) into the active key capture.
+///
+/// `is_escape` unbinds to `InputConstants.UNKNOWN`. Non-Escape `UNKNOWN` (`0`) is
+/// ignored while keeping capture open, matching MC `26.4.1` `KeyBindsScreen.keyPressed`.
+pub fn ctrl_capture_key_press(
+    mut cs: ControllerState,
+    sdl_scancode: i32,
+    now_ms: u64,
+    unbound_label: str,
+) -> CaptureOutcome {
+    if !ctrl_is_capturing(cs) {
+        return .Ignored
+    }
+    let idx: u64 = cs.capture.selected_idx.to_u64()
+    let pressed: InputKey = InputKey { key_type: .Keyboard, code: sdl_scancode }
+    let is_esc: bool = sdl_scancode == SDL_KEY_ESCAPE
+
+    if cs.entries[idx].supports_modifiers {
+        // Match upstream NeoForgePlatformHelper.handleKeyPress (commits on release).
+        if is_esc {
+            return .Pending
+        }
+        if key_is_unknown(pressed) || sdl_scancode < 0i32 {
+            return .Pending
+        }
+        if key_is_unknown(cs.capture.last_modifier) && key_is_modifier(pressed) {
+            cs.capture.last_modifier = pressed
+            cs.capture.modifier_held = true
+        } else {
+            cs.capture.last_key = pressed
+            cs.capture.key_held = true
+        }
+        return .Pending
+    }
+
+    if is_esc {
+        commit_binding_change(mut cs, idx, key_unknown(), KEYMOD_NONE, now_ms, unbound_label)
+        return .Committed
+    }
+    if key_is_unknown(pressed) || sdl_scancode < 0i32 {
+        return .Pending
+    }
+    commit_binding_change(mut cs, idx, pressed, KEYMOD_NONE, now_ms, unbound_label)
+    .Committed
+}
+
+/// Feeds a keyboard key-release (SDL3 scancode) into an active modifier-chord capture.
+pub fn ctrl_capture_key_release(
+    mut cs: ControllerState,
+    sdl_scancode: i32,
+    now_ms: u64,
+    unbound_label: str,
+) -> CaptureOutcome {
+    if !ctrl_is_capturing(cs) {
+        return .Ignored
+    }
+    let idx: u64 = cs.capture.selected_idx.to_u64()
+    if !cs.entries[idx].supports_modifiers {
+        return .Ignored
+    }
+    if sdl_scancode == SDL_KEY_ESCAPE {
+        commit_binding_change(mut cs, idx, key_unknown(), KEYMOD_NONE, now_ms, unbound_label)
+        return .Committed
+    }
+    let released: InputKey = InputKey { key_type: .Keyboard, code: sdl_scancode }
+    if cs.capture.last_key == released {
+        cs.capture.key_held = false
+    } else if cs.capture.last_modifier == released {
+        cs.capture.modifier_held = false
+    }
+    if cs.capture.key_held || cs.capture.modifier_held {
+        return .Pending
+    }
+    if !key_is_unknown(cs.capture.last_key) {
+        let m: u16 = modifier_bit_for_key(cs.capture.last_modifier)
+        let k: InputKey = cs.capture.last_key
+        commit_binding_change(mut cs, idx, k, m, now_ms, unbound_label)
+        return .Committed
+    }
+    if !key_is_unknown(cs.capture.last_modifier) {
+        let k: InputKey = cs.capture.last_modifier
+        commit_binding_change(mut cs, idx, k, KEYMOD_NONE, now_ms, unbound_label)
+        return .Committed
+    }
+    .Pending
+}
+
+/// Feeds a mouse button press (SDL3 button `1..=32`) into the active key capture.
+pub fn ctrl_capture_mouse_press(
+    mut cs: ControllerState,
+    sdl_button: i32,
+    now_ms: u64,
+    unbound_label: str,
+) -> CaptureOutcome {
+    if !ctrl_is_capturing(cs) {
+        return .Ignored
+    }
+    if sdl_button < 1i32 || sdl_button > 32i32 {
+        return .Pending
+    }
+    let idx: u64 = cs.capture.selected_idx.to_u64()
+    let m: u16 = if cs.entries[idx].supports_modifiers {
+        modifier_bit_for_key(cs.capture.last_modifier)
+    } else {
+        KEYMOD_NONE
+    }
+    let k: InputKey = InputKey { key_type: .Mouse, code: sdl_button }
+    cs.suppress_frame_click = true
+    commit_binding_change(mut cs, idx, k, m, now_ms, unbound_label)
+    .Committed
+}
+
+/// Resets a single keybind `entries[entry_idx]` to its default (matches per-row `Reset` button).
+pub fn ctrl_reset_one(mut cs: ControllerState, entry_idx: u32) -> bool {
+    let idx: u64 = entry_idx.to_u64()
+    if idx >= cs.entries.len() || entry_is_default(cs.entries[idx]) {
+        return false
+    }
+    let id_hash: u64 = cs.entries[idx].id_hash
+    let dk: InputKey = cs.entries[idx].default_key
+    let dkn: str = cs.entries[idx].default_key_name.clone()
+    let dkl: str = cs.entries[idx].default_key_label.clone()
+    let dm: u16 = cs.entries[idx].default_mod_mask & KEYMOD_ALL
+    cs.entries[idx].key = dk
+    cs.entries[idx].key_name = move dkn
+    cs.entries[idx].key_label = move dkl
+    cs.entries[idx].mod_mask = dm
+    if cs.capture.selected_idx == entry_idx.to_i32() {
+        cs.capture = capture_state_idle()
+    }
+    push_mutation(mut cs, .ResetOne { id_hash })
+    push_mutation(mut cs, .SaveOptions)
+    cs.dirty_options = false
+    conflict_matrix_rebuild(mut cs.conflicts, cs.entries)
+    ctrl_recalculate_free_keys(mut cs)
+    if !ctrl_can_reset(cs) {
+        cs.confirming_reset = false
+    }
+    ctrl_refresh_suggestions(mut cs)
+    true
+}
+
+/// Handles clicking `Reset Keys` / `Confirm?` with upstream two-click confirmation (`PRESS_RESET`).
+///
+/// First click arms `confirming_reset = true` and returns `false`.
+/// Second click resets every binding to its default, queues `ResetAll` + `SaveOptions`,
+/// clears `confirming_reset`, and returns `true`.
+pub fn ctrl_press_reset_all(mut cs: ControllerState) -> bool {
+    if !ctrl_reset_button_enabled(cs) {
+        cs.confirming_reset = false
+        return false
+    }
+    cs.confirming_reset = !cs.confirming_reset
+    if cs.confirming_reset {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < cs.entries.len() {
+        let dk: InputKey = cs.entries[i].default_key
+        let dkn: str = cs.entries[i].default_key_name.clone()
+        let dkl: str = cs.entries[i].default_key_label.clone()
+        let dm: u16 = cs.entries[i].default_mod_mask & KEYMOD_ALL
+        cs.entries[i].key = dk
+        cs.entries[i].key_name = move dkn
+        cs.entries[i].key_label = move dkl
+        cs.entries[i].mod_mask = dm
+        i += 1u64
+    }
+    cs.capture = capture_state_idle()
+    push_mutation(mut cs, .ResetAll)
+    push_mutation(mut cs, .SaveOptions)
+    cs.dirty_options = false
+    conflict_matrix_rebuild(mut cs.conflicts, cs.entries)
+    ctrl_recalculate_free_keys(mut cs)
+    ctrl_refresh_suggestions(mut cs)
+    true
+}
+
+/// Joins the localized display names of all bindings conflicting with `entries[entry_idx]`
+/// using `", "` (matches upstream `NewKeyBindsList.KeyEntry.refreshEntry`).
+pub fn ctrl_format_conflict_peers(cs: ControllerState, entry_idx: u64) -> str {
+    let cnt: u32 = conflict_count(cs.conflicts, entry_idx)
+    if cnt == 0u32 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let k: u32 = 0u32
+    while k < cnt {
+        if conflict_peer(cs.conflicts, entry_idx, k) is .Some(pi) {
+            if pi.to_u64() < cs.entries.len() {
+                if out.len() > 0u64 {
+                    out.push_str(", ")
+                }
+                out.push_str(cs.entries[pi.to_u64()].display_name)
+            }
+        }
+        k += 1u32
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Drains and clears all queued `KeybindMutation` records in FIFO order.
+pub fn ctrl_take_mutations(mut cs: ControllerState) -> Vec<KeybindMutation> {
+    let out: Vec<KeybindMutation> = Vec.with_capacity<KeybindMutation>(cs.pending_mutations.len())
+    let i: u64 = 0u64
+    while i < cs.pending_mutations.len() {
+        out.push(cs.pending_mutations[i])
+        i += 1u64
+    }
+    cs.pending_mutations.clear()
+    out
+}

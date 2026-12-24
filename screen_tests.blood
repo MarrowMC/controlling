@@ -1,0 +1,338 @@
+namespace controlling
+
+// `marrow.SimHost` tests for `i18n.blood`, `screen.blood`, and `lib.blood`.
+
+priv fn sc_has_node(st: marrow.SimState, id: str, role: marrow.UiRole) -> bool {
+    let i: u64 = 0u64
+    while i < st.tree.len() {
+        if st.tree[i].id == id && st.tree[i].role == role {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sc_find_rect(st: marrow.SimState, id: str) -> Option<marrow.Rect> {
+    let i: u64 = 0u64
+    while i < st.tree.len() {
+        if st.tree[i].id == id {
+            return .Some(st.tree[i].bounds)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sc_assert_sharp_and_balanced(st: marrow.SimState) {
+    let i: u64 = 0u64
+    while i < st.surfaces.len() {
+        let (_, r, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[i]
+        assert style.radius_px == 0u8
+        assert std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
+        assert std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+        assert r.x == std.f32.round(r.x) && r.y == std.f32.round(r.y)
+        assert r.w == std.f32.round(r.w) && r.h == std.f32.round(r.h)
+        i += 1u64
+    }
+    assert st.current_layer == .Base
+    assert st.layer_stack.len() == 0u64
+    assert st.clip_stack.len() == 0u64
+}
+
+priv fn sc_set_viewport(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, w: i32, h: i32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = w
+        st.viewport_h = h
+        st.current_clip = marrow.rect(0.0f32, 0.0f32, w.to_f32(), h.to_f32())
+    })
+}
+
+priv fn sc_set_pointer(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: f32, y: f32) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.pointer_x = x
+        st.pointer_y = y
+    })
+}
+
+test "command_parser_and_i18n_formatting" {
+    assert parse_client_command("controlling") == .Open
+    assert parse_client_command("  CONTROLLING  ") == .Open
+    assert parse_client_command("controlling open") == .Open
+    assert parse_client_command("controlling keys") == .Open
+    assert parse_client_command("controlling reload") == .Reload
+    assert parse_client_command("controlling status") == .Status
+    assert parse_client_command("controlling help") == .Help
+    assert parse_client_command("controlling bogus") == .Help
+    assert parse_client_command("controlling2") == .Ignore
+    assert parse_client_command("gamemode creative") == .Ignore
+    assert parse_client_command("") == .Ignore
+
+    let lbl: Labels = labels_default()
+    assert format_sort_label(lbl, .None) == "Sort: None"
+    assert format_sort_label(lbl, .Az) == "Sort: A->Z"
+    assert format_sort_label(lbl, .Za) == "Sort: Z->A"
+    assert format_sort_label(lbl, .KeyAz) == "Sort: Key A->Z"
+    assert format_sort_label(lbl, .KeyZa) == "Sort: Key Z->A"
+    assert format_duplicate_tooltip("Also used for:\n%s", "Jump, Sneak") == "Also used for:\nJump, Sneak"
+    assert format_duplicate_tooltip("Prefix %s suffix", "Jump") == "Prefix Jump suffix"
+    assert format_duplicate_tooltip("No placeholder", "Jump") == "No placeholder Jump"
+    assert format_duplicate_tooltip("", "Jump") == "Jump"
+}
+
+test "simhost_lifecycle_commands_two_step_escape_and_no_leak" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+
+        // Closed screen emits zero draw calls.
+        sc_set_viewport(s, 640i32, 360i32)
+        on_hud_2d()
+        let empty_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+            st.surfaces.len() == 0u64 && st.tree.len() == 0u64
+        })
+        assert empty_ok
+
+        // Foreign screen with same SCREEN_ID does not leak.
+        marrow.sim_set_gui_screen(s, true, SCREEN_ID.to_u32())
+        on_hud_2d()
+        let foreign_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+            st.surfaces.len() == 0u64 && st.tree.len() == 0u64
+        })
+        assert foreign_ok
+        marrow.sim_set_gui_screen(s, false, 0u32)
+
+        // Unrelated command passes through uncancelled.
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_command_text(s, "help")
+        on_client_command()
+        assert !marrow.sim_event_cancelled(s)
+
+        // Deferred open while ChatScreen is open.
+        marrow.sim_set_gui_screen(s, true, 0u32)
+        marrow.sim_set_command_text(s, "controlling")
+        on_client_command()
+        assert marrow.sim_event_cancelled(s)
+        on_client_tick()
+        assert marrow.Ui.gui_screen_id() == 0u32
+        marrow.sim_set_gui_screen(s, false, 0u32)
+        on_client_tick()
+        assert marrow.Ui.gui_screen_open()
+        assert marrow.Ui.gui_screen_id() == SCREEN_ID.to_u32()
+
+        // First render requests focus on qualified search ID and renders honest unsynced state.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        on_hud_2d()
+        let focus_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+            sc_assert_sharp_and_balanced(st)
+            assert sc_has_node(st, UI_ID_PANEL, .Panel)
+            assert sc_has_node(st, UI_ID_TITLE, .Text)
+            assert sc_has_node(st, UI_ID_SEARCH, .Input)
+            assert sc_has_node(st, UI_ID_EMPTY_MSG, .Text)
+            assert sc_has_node(st, UI_ID_TOGGLE_FREE, .Button)
+            assert sc_has_node(st, UI_ID_SORT, .Button)
+            assert sc_has_node(st, UI_ID_SHOW_NONE, .Button)
+            assert sc_has_node(st, UI_ID_SHOW_CONFLICTS, .Button)
+            assert sc_has_node(st, UI_ID_RESET_ALL, .Button)
+            assert sc_has_node(st, UI_ID_DONE, .Button)
+            assert st.exclusions.len() == 1u64
+            st.ui_focused_id == search_focus_hash()
+        })
+        assert focus_ok
+
+        // Simulate Ctrl+F focusing search, then two-step Escape (1st blurs, 2nd closes).
+        marrow.sim_advance_frame(s)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.key_mods = marrow.MOD_CTRL
+        })
+        marrow.sim_tap_key(s, marrow.KEY_F)
+        marrow.sim_set_event_cancelled(s, false)
+        on_input()
+        assert marrow.sim_event_cancelled(s)
+
+        marrow.sim_advance_frame(s)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.key_mods = 0u8
+        })
+        marrow.sim_tap_key(s, marrow.KEY_ESCAPE)
+        marrow.sim_set_event_cancelled(s, false)
+        on_input()
+        assert marrow.sim_event_cancelled(s)
+        assert marrow.Ui.gui_screen_open() // still open after first Escape!
+
+        marrow.sim_advance_frame(s)
+        marrow.sim_tap_key(s, marrow.KEY_ESCAPE)
+        marrow.sim_set_event_cancelled(s, false)
+        on_input()
+        assert marrow.sim_event_cancelled(s)
+        assert !marrow.Ui.gui_screen_open() // closed on second Escape!
+
+        // Deferred open expires after PENDING_OPEN_TIMEOUT_TICKS.
+        marrow.sim_advance_frame(s)
+        marrow.sim_set_gui_screen(s, true, 0u32)
+        marrow.sim_set_command_text(s, "controlling open")
+        on_client_command()
+        let t: u32 = 0u32
+        while t <= PENDING_OPEN_TIMEOUT_TICKS.to_u32() {
+            on_client_tick()
+            t += 1u32
+        }
+        marrow.sim_set_gui_screen(s, false, 0u32)
+        on_client_tick()
+        assert !marrow.Ui.gui_screen_open()
+
+        // Shutdown is idempotent and leaves no ghost screen on re-init.
+        marrow.sim_set_command_text(s, "controlling")
+        on_client_command()
+        assert marrow.Ui.gui_screen_open()
+        on_shutdown()
+        assert !marrow.Ui.gui_screen_open()
+        assert marrow.Core.state_handle_get() == 0u64
+        on_shutdown()
+        on_init()
+        assert !marrow.Ui.gui_screen_open()
+        on_shutdown()
+    }
+}
+
+test "simhost_populated_screen_resolutions_interactions_and_i18n" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    // Localization override + invalid UTF-8 fallback.
+    let h_sort: u64 = std.hash.xxh64("options.sort", 0u64)
+    let h_bad: u64 = std.hash.xxh64("options.confirmReset", 0u64)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.locale.insert(h_sort, std.bytes.of_str("Sortieren"))
+        let bad: Vec<u8> = [0xFFu8, 0xFEu8]
+        st.locale.insert(h_bad, move bad)
+    })
+
+    let cs: ControllerState = controller_new()
+    ctrl_load_catalog(mut cs, 7u64, mt_sample_entries(), mt_sample_known())
+    // Trigger a conflict (Walk Forwards -> Space) so conflict markers/brackets/tooltip render.
+    assert ctrl_begin_capture(mut cs, 1u32)
+    assert ctrl_capture_key_press(mut cs, 44i32, 100u64, "Not Bound") == .Committed
+    ctrl_on_open(mut cs)
+
+    let sizes: [(i32, i32); 3] = [(640i32, 360i32), (1146i32, 480i32), (320i32, 240i32)]
+    provide { marrow.SimHost(s) } {
+        let lbl: Labels = labels_load()
+        assert lbl.sort == "Sortieren"
+        assert lbl.confirm_reset == "Confirm?"
+
+        let si: u64 = 0u64
+        while si < 3u64 {
+            let (vw, vh): (i32, i32) = sizes[si]
+            marrow.sim_advance_frame(s)
+            sc_set_viewport(s, vw, vh)
+            sc_set_pointer(s, 2.0f32, 2.0f32)
+            let res: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
+            assert !res.close_requested
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+                sc_assert_sharp_and_balanced(st)
+                if sc_find_rect(st, UI_ID_PANEL) is .Some(pr) {
+                    assert pr.x >= 0.0f32 && pr.y >= 0.0f32
+                    assert pr.x + pr.w <= vw.to_f32()
+                    assert pr.y + pr.h <= vh.to_f32()
+                } else {
+                    assert false
+                }
+                assert sc_has_node(st, "controlling.row.0.bind", .Button)
+                assert sc_has_node(st, "controlling.row.0.reset", .Button)
+            })
+            si += 1u64
+        }
+
+        // Hover conflicting bind button -> emits tooltip with balanced layers.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        let _: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
+        let btn_r_opt: Option<marrow.Rect> = std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.Rect>>(s, |mut st: marrow.SimState| -> Option<marrow.Rect> {
+            sc_find_rect(st, "controlling.row.0.bind")
+        })
+        let .Some(btn_r) = btn_r_opt else {
+            assert false
+            return
+        }
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        let hx: f32 = btn_r.x + 10.0f32
+        let hy: f32 = btn_r.y + 8.0f32
+        sc_set_pointer(s, hx, hy)
+        let _: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, hx, hy, 0.0f32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            sc_assert_sharp_and_balanced(st)
+            assert st.tooltips.len() == 1u64
+            assert st.glyphs.len() > 0u64
+        })
+
+        // Focused search box shows autocomplete popover; clicking row 0 inserts `category:`.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.focused_id = UI_ID_SEARCH.clone()
+        })
+        cs.search_focused = true
+        marrow.sim_click(s, "controlling.ac.0")
+        let _: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
+        assert cs.search_text == "category:"
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            sc_assert_sharp_and_balanced(st)
+            assert sc_has_node(st, UI_ID_AC_PANEL, .Panel)
+        })
+
+        // Quick-clear button clears search.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, UI_ID_SEARCH_CLEAR)
+        let _: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
+        assert cs.search_text == ""
+
+        // Toggle Free renders FreeKeysList cleanly, then back, then two-click Reset All, then Done.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.focused_id = ""
+        })
+        marrow.sim_click(s, UI_ID_TOGGLE_FREE)
+        let _: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
+        assert cs.show_free
+
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        let _: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            sc_assert_sharp_and_balanced(st)
+        })
+
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, UI_ID_TOGGLE_FREE)
+        let _: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
+        assert !cs.show_free
+
+        // Two-click Reset All via UI button.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, UI_ID_RESET_ALL)
+        let r_arm: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
+        assert cs.confirming_reset && !r_arm.mutated
+
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, UI_ID_RESET_ALL)
+        let r_do: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
+        assert !cs.confirming_reset && r_do.mutated && !ctrl_can_reset(cs)
+
+        // Done closes.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, UI_ID_DONE)
+        let r_done: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
+        assert r_done.close_requested
+    }
+}

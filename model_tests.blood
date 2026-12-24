@@ -1,0 +1,429 @@
+namespace controlling
+
+// Unit, property, and `@budget(max_heap_allocs: 0)` tests for `model.blood`:
+// catalog sorting, `.hidden` categories, CSR conflict matrix, SDL3 type+code
+// separation, `DisplayMode`, `SortOrder`, `FreeKeysList`, autocomplete
+// suggestions, key/mouse/modifier-chord capture, and two-click `Reset All`.
+
+priv fn mt_kb(
+    name_key: str,
+    display_name: str,
+    cat_key: str,
+    cat_label: str,
+    cat_order: u32,
+    order: i32,
+    key: InputKey,
+    key_name: str,
+    key_label: str,
+) -> KeybindEntry {
+    KeybindEntry {
+        id_hash: std.hash.xxh64(name_key, 0u64)
+        name_key: name_key.clone()
+        display_name: display_name.clone()
+        category_key: cat_key.clone()
+        category_label: cat_label.clone()
+        category_order: cat_order
+        order
+        key
+        key_name: key_name.clone()
+        key_label: key_label.clone()
+        default_key: key
+        default_key_name: key_name.clone()
+        default_key_label: key_label.clone()
+        mod_mask: KEYMOD_NONE
+        default_mod_mask: KEYMOD_NONE
+        context: .Universal
+        is_mod_keybind: false
+        is_toggle: false
+        supports_modifiers: false
+    }
+}
+
+priv fn mt_sample_entries() -> Vec<KeybindEntry> {
+    let v: Vec<KeybindEntry> = Vec.new<KeybindEntry>()
+    // Intentionally unsorted to verify `KeyMapping.compareTo` sorting.
+    v.push(mt_kb("key.attack", "Attack/Destroy", "key.category.minecraft.gameplay", "Gameplay", 1u32, 0i32,
+        InputKey { key_type: .Mouse, code: 1i32 }, "key.mouse.left", "Left Button"))
+    v.push(mt_kb("key.left", "Strafe Left", "key.category.minecraft.movement", "Movement", 0u32, 1i32,
+        InputKey { key_type: .Keyboard, code: 4i32 }, "key.keyboard.a", "A"))
+    v.push(mt_kb("key.jump", "Jump", "key.category.minecraft.movement", "Movement", 0u32, 0i32,
+        InputKey { key_type: .Keyboard, code: 44i32 }, "key.keyboard.space", "Space"))
+    v.push(mt_kb("key.forward", "Walk Forwards", "key.category.minecraft.movement", "Movement", 0u32, 0i32,
+        InputKey { key_type: .Keyboard, code: 26i32 }, "key.keyboard.w", "W"))
+    v.push(mt_kb("key.smoothCamera", "Toggle Cinematic Camera", "key.category.minecraft.misc", "Miscellaneous", 2u32, 0i32,
+        key_unknown(), "key.keyboard.unknown", "Not Bound"))
+    // Bound to Mouse 4 (SDL code 4 == KEY_A code 4!) - MUST NOT conflict with Strafe Left (Keyboard 4)!
+    v.push(mt_kb("key.pickItem", "Pick Block", "key.category.minecraft.gameplay", "Gameplay", 1u32, 1i32,
+        InputKey { key_type: .Mouse, code: 4i32 }, "key.mouse.4", "Button 4"))
+    // Hidden category binding - hidden from list, still participates in conflicts if colliding.
+    v.push(mt_kb("key.secret", "Secret Action", "key.category.test.hidden", "Hidden", 9u32, 0i32,
+        InputKey { key_type: .Keyboard, code: 11i32 }, "key.keyboard.h", "H"))
+    v
+}
+
+priv fn mt_sample_known() -> Vec<KnownKey> {
+    let v: Vec<KnownKey> = Vec.new<KnownKey>()
+    v.push(KnownKey { key: key_unknown(), name: "key.keyboard.unknown", display_name: "Not Bound" })
+    v.push(KnownKey { key: InputKey { key_type: .Keyboard, code: 100i32 }, name: "key.keyboard.world.1", display_name: "World 1" })
+    v.push(KnownKey { key: InputKey { key_type: .Keyboard, code: 50i32 }, name: "key.keyboard.world.2", display_name: "World 2" })
+    v.push(KnownKey { key: InputKey { key_type: .Keyboard, code: 4i32 }, name: "key.keyboard.a", display_name: "A" })
+    v.push(KnownKey { key: InputKey { key_type: .Keyboard, code: 10i32 }, name: "key.keyboard.g", display_name: "G" })
+    v.push(KnownKey { key: InputKey { key_type: .Keyboard, code: 11i32 }, name: "key.keyboard.h", display_name: "H" })
+    v.push(KnownKey { key: InputKey { key_type: .Keyboard, code: 26i32 }, name: "key.keyboard.w", display_name: "W" })
+    v.push(KnownKey { key: InputKey { key_type: .Keyboard, code: 44i32 }, name: "key.keyboard.space", display_name: "Space" })
+    v.push(KnownKey { key: InputKey { key_type: .Keyboard, code: 225i32 }, name: "key.keyboard.left.shift", display_name: "Left Shift" })
+    v.push(KnownKey { key: InputKey { key_type: .Mouse, code: 1i32 }, name: "key.mouse.left", display_name: "Left Button" })
+    v.push(KnownKey { key: InputKey { key_type: .Mouse, code: 4i32 }, name: "key.mouse.4", display_name: "Button 4" })
+    v.push(KnownKey { key: InputKey { key_type: .Mouse, code: 5i32 }, name: "key.mouse.5", display_name: "Button 5" })
+    v
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mt_zero_alloc_conflict_and_filter(
+    entries: [KeybindEntry],
+    cm: ConflictMatrix,
+    query: str,
+    mut sc: SearchScratch,
+    mut offs: [u32],
+    mut peers: [u32],
+    mut kinds: [ConflictKind],
+    mut out_idx: [u32],
+) -> (u32, u32) {
+    let edges: u32 = compute_conflicts_into(entries, mut offs, mut peers, mut kinds)
+    parse_query(query, mut sc)
+    let cnt: u32 = filter_key_indices_into(entries, cm, query, sc, .All, .KeyAz, mut out_idx)
+    (edges, cnt)
+}
+
+@overflow(wrap)
+priv fn mt_rng(x: u64) -> u64 {
+    let v: u64 = x
+    v = v ^ (v << 13u64)
+    v = v ^ (v >> 7u64)
+    v = v ^ (v << 17u64)
+    v
+}
+
+test "model_catalog_sort_hidden_and_sdl3_mouse_no_false_conflict" {
+    let cs: ControllerState = controller_new()
+    assert !cs.host_synced
+    ctrl_load_catalog(mut cs, 1u64, mt_sample_entries(), mt_sample_known())
+    assert cs.host_synced && cs.host_revision == 1u64
+    assert cs.entries.len() == 7u64
+
+    // Vanilla compareTo: Movement (order 0: Jump, Walk Forwards; order 1: Strafe Left),
+    // Gameplay (Attack, Pick Block), Misc (Toggle Cinematic Camera), Hidden (Secret).
+    assert cs.entries[0u64].name_key == "key.jump"
+    assert cs.entries[1u64].name_key == "key.forward"
+    assert cs.entries[2u64].name_key == "key.left"
+    assert cs.entries[3u64].name_key == "key.attack"
+    assert cs.entries[4u64].name_key == "key.pickItem"
+    assert cs.entries[5u64].name_key == "key.smoothCamera"
+    assert cs.entries[6u64].name_key == "key.secret"
+
+    // 3 visible category headers + 6 visible key rows (hidden excluded).
+    assert cs.all_key_rows.len() == 9u64
+    assert cs.visible_rows.len() == 9u64
+    assert cs.visible_rows[0u64] == .CategoryHeader { entry_idx: 0u32 }
+
+    // Mouse 4 (code 4) MUST NOT conflict with Keyboard A (code 4).
+    let i: u64 = 0u64
+    while i < cs.entries.len() {
+        assert !conflict_has(cs.conflicts, i)
+        i += 1u64
+    }
+
+    // GLFW -> SDL3 mouse button mapping.
+    assert glfw_to_sdl_mouse_button(0i32) == 1i32
+    assert glfw_to_sdl_mouse_button(1i32) == 3i32
+    assert glfw_to_sdl_mouse_button(2i32) == 2i32
+    assert glfw_to_sdl_mouse_button(3i32) == 4i32
+    assert glfw_to_sdl_mouse_button(4i32) == 5i32
+    assert glfw_to_sdl_mouse_button(-1i32) == -1i32
+    assert glfw_to_sdl_mouse_button(32i32) == -1i32
+
+    // Zero-alloc probe for conflict matrix + filter/sort.
+    let offs: [u32; 16] = [0u32; 16]
+    let peers: [u32; 64] = [0u32; 64]
+    let kinds: [ConflictKind; 16] = [.None; 16]
+    let out_idx: [u32; 16] = [0u32; 16]
+    let sc: SearchScratch = search_scratch_new()
+    let (edges, cnt): (u32, u32) = mt_zero_alloc_conflict_and_filter(
+        cs.entries, cs.conflicts, "category:movement", mut sc, mut offs, mut peers, mut kinds, mut out_idx,
+    )
+    assert edges == 0u32
+    assert cnt == 3u32
+    // KeyAz: A (Strafe Left=2), Space (Jump=0), W (Walk Forwards=1).
+    assert out_idx[0u64] == 2u32 && out_idx[1u64] == 0u32 && out_idx[2u64] == 1u32
+}
+
+test "model_conflicts_contexts_modifiers_and_hidden_peer" {
+    let entries: Vec<KeybindEntry> = Vec.new<KeybindEntry>()
+    let a: KeybindEntry = mt_kb("k.ingame", "InGame R", "key.category.m", "M", 0u32, 0i32,
+        InputKey { key_type: .Keyboard, code: 21i32 }, "key.keyboard.r", "R")
+    a.context = .InGame
+    let b: KeybindEntry = mt_kb("k.gui", "Gui R", "key.category.m", "M", 0u32, 1i32,
+        InputKey { key_type: .Keyboard, code: 21i32 }, "key.keyboard.r", "R")
+    b.context = .Gui
+    let c: KeybindEntry = mt_kb("k.shift_r", "Shift R", "key.category.m", "M", 0u32, 2i32,
+        InputKey { key_type: .Keyboard, code: 21i32 }, "key.keyboard.r", "SHIFT + R")
+    c.context = .InGame
+    c.mod_mask = KEYMOD_SHIFT
+    c.supports_modifiers = true
+    let d: KeybindEntry = mt_kb("k.ctrl_r", "Ctrl R", "key.category.m", "M", 0u32, 3i32,
+        InputKey { key_type: .Keyboard, code: 21i32 }, "key.keyboard.r", "CTRL + R")
+    d.context = .InGame
+    d.mod_mask = KEYMOD_CTRL
+    d.supports_modifiers = true
+    entries.push(move a)
+    entries.push(move b)
+    entries.push(move c)
+    entries.push(move d)
+
+    let cm: ConflictMatrix = conflict_matrix_new()
+    conflict_matrix_rebuild(mut cm, entries)
+    // InGame vs Gui does not conflict.
+    assert !conflict_has(cm, 1u64)
+    // InGame R (no mod) has modifier conflict with Shift+R and Ctrl+R.
+    assert conflict_kind_of(cm, 0u64) == .ModifierConflict
+    assert conflict_count(cm, 0u64) == 2u32
+    // Shift+R and Ctrl+R do NOT conflict with each other, only with bare R.
+    assert conflict_count(cm, 2u64) == 1u32 && conflict_peer(cm, 2u64, 0u32) == .Some(0u32)
+    assert conflict_count(cm, 3u64) == 1u32 && conflict_peer(cm, 3u64, 0u32) == .Some(0u32)
+
+    // Hidden binding still triggers conflict detection (matches upstream options.keyMappings loop).
+    let cs: ControllerState = controller_new()
+    ctrl_load_catalog(mut cs, 1u64, mt_sample_entries(), mt_sample_known())
+    assert ctrl_begin_capture(mut cs, 0u32)
+    assert ctrl_capture_key_press(mut cs, 11i32, 100u64, "Not Bound") == .Committed
+    assert conflict_kind_of(cs.conflicts, 0u64) == .SameKey
+    assert ctrl_format_conflict_peers(cs, 0u64) == "Secret Action"
+}
+
+test "model_display_modes_sort_orders_and_free_keys" {
+    let cs: ControllerState = controller_new()
+    ctrl_load_catalog(mut cs, 1u64, mt_sample_entries(), mt_sample_known())
+
+    // Show Unbound -> only Toggle Cinematic Camera (index 5).
+    ctrl_press_show_none(mut cs)
+    assert cs.display_mode == .None
+    assert cs.visible_rows.len() == 1u64
+    assert cs.visible_rows[0u64] == .KeyRow { entry_idx: 5u32 }
+
+    // Switch straight to Show Conflicts -> empty before any conflict.
+    ctrl_press_show_conflicting(mut cs)
+    assert cs.display_mode == .Conflicting
+    assert cs.visible_rows.len() == 0u64
+
+    // Rebind Walk Forwards (1) to Space (44) -> conflicts with Jump (0).
+    assert ctrl_begin_capture(mut cs, 1u32)
+    assert ctrl_capture_key_press(mut cs, 44i32, 200u64, "Not Bound") == .Committed
+    ctrl_filter_keys(mut cs)
+    assert cs.visible_rows.len() == 2u64
+    assert ctrl_format_conflict_peers(cs, 0u64) == "Walk Forwards"
+    assert ctrl_format_conflict_peers(cs, 1u64) == "Jump"
+
+    // Toggle Show Conflicts off -> back to All with category headers.
+    ctrl_press_show_conflicting(mut cs)
+    assert cs.display_mode == .All
+    assert cs.visible_rows.len() == 9u64
+
+    // Cycle all 5 SortOrders (category headers removed when sorted).
+    ctrl_press_sort(mut cs)
+    assert cs.sort_order == .Az && cs.visible_rows.len() == 6u64
+    assert cs.visible_rows[0u64] == .KeyRow { entry_idx: 3u32 } // Attack/Destroy
+    assert cs.visible_rows[5u64] == .KeyRow { entry_idx: 1u32 } // Walk Forwards
+
+    ctrl_press_sort(mut cs)
+    assert cs.sort_order == .Za
+    assert cs.visible_rows[0u64] == .KeyRow { entry_idx: 1u32 }
+    assert cs.visible_rows[5u64] == .KeyRow { entry_idx: 3u32 }
+
+    // KeyAz: both Jump and Walk Forwards are on "Space" -> tie-break by name asc (Jump before Walk Forwards).
+    ctrl_press_sort(mut cs)
+    assert cs.sort_order == .KeyAz
+    assert cs.visible_rows[4u64] == .KeyRow { entry_idx: 0u32 }
+    assert cs.visible_rows[5u64] == .KeyRow { entry_idx: 1u32 }
+
+    // KeyZa: tie-break by name desc (Walk Forwards before Jump).
+    ctrl_press_sort(mut cs)
+    assert cs.sort_order == .KeyZa
+    assert cs.visible_rows[0u64] == .KeyRow { entry_idx: 1u32 }
+    assert cs.visible_rows[1u64] == .KeyRow { entry_idx: 0u32 }
+
+    ctrl_press_sort(mut cs)
+    assert cs.sort_order == .None && cs.visible_rows.len() == 9u64
+
+    // Toggle Free: W (26) became free when Walk Forwards moved to Space!
+    // Eligible & unbound: Button 5, G, Left Shift, W (excludes UNKNOWN, world.1, world.2, A, H, Space, Left Button, Button 4).
+    ctrl_press_toggle_free(mut cs)
+    assert cs.show_free
+    assert !ctrl_filter_buttons_enabled(cs)
+    assert !ctrl_reset_button_enabled(cs)
+    assert cs.visible_rows.len() == 5u64 // FreeHeader + 4 free keys
+    assert cs.visible_rows[0u64] == .FreeHeader
+    // Verify sorted by display_name: Button 5, G, Left Shift, W.
+    assert cs.known_keys[cs.free_indices[0u64].to_u64()].display_name == "Button 5"
+    assert cs.known_keys[cs.free_indices[1u64].to_u64()].display_name == "G"
+    assert cs.known_keys[cs.free_indices[2u64].to_u64()].display_name == "Left Shift"
+    assert cs.known_keys[cs.free_indices[3u64].to_u64()].display_name == "W"
+
+    // Filter FreeKeysList by `input.getName()` (e.g. `mouse`).
+    ctrl_set_search(mut cs, "mouse", 5u32)
+    assert cs.visible_rows.len() == 1u64
+    // `category:` never matches FreeKeysList entries.
+    ctrl_set_search(mut cs, "category:move", 13u32)
+    assert cs.visible_rows.len() == 0u64
+
+    // Disabled filter/sort buttons are no-ops while show_free is true.
+    ctrl_press_sort(mut cs)
+    assert cs.sort_order == .None
+    ctrl_press_show_none(mut cs)
+    assert cs.display_mode == .All
+
+    // Toggle Free back off.
+    ctrl_clear_search(mut cs)
+    ctrl_press_toggle_free(mut cs)
+    assert !cs.show_free && ctrl_filter_buttons_enabled(cs) && ctrl_reset_button_enabled(cs)
+}
+
+test "model_capture_vanilla_mouse_chord_and_reset_confirmation" {
+    let cs: ControllerState = controller_new()
+    let entries: Vec<KeybindEntry> = mt_sample_entries()
+    let mod_kb: KeybindEntry = mt_kb("key.probe.toggle", "Toggle Probe", "key.category.probe", "Probe", 3u32, 0i32,
+        key_unknown(), "key.keyboard.unknown", "Not Bound")
+    mod_kb.is_mod_keybind = true
+    mod_kb.supports_modifiers = true
+    entries.push(move mod_kb)
+    ctrl_load_catalog(mut cs, 1u64, move entries, mt_sample_known())
+    assert !ctrl_can_reset(cs)
+
+    // Vanilla capture: UNKNOWN (0) stays pending; Escape (41) unbinds; Mouse 5 binds Mouse(5).
+    assert ctrl_begin_capture(mut cs, 0u32)
+    assert ctrl_capture_key_press(mut cs, 0i32, 10u64, "Not Bound") == .Pending
+    assert ctrl_is_capturing(cs)
+    assert ctrl_capture_key_press(mut cs, SDL_KEY_ESCAPE, 20u64, "Not Bound") == .Committed
+    assert !ctrl_is_capturing(cs)
+    assert entry_is_unbound(cs.entries[0u64])
+    assert cs.entries[0u64].key_label == "Not Bound"
+    assert cs.capture.last_selection_ms == 20u64
+
+    assert ctrl_begin_capture(mut cs, 0u32)
+    assert ctrl_capture_mouse_press(mut cs, 5i32, 30u64, "Not Bound") == .Committed
+    assert cs.entries[0u64].key == InputKey { key_type: .Mouse, code: 5i32 }
+    assert cs.entries[0u64].key_label == "Button 5"
+    assert cs.suppress_frame_click
+
+    // Modifier-chord capture (Shift + G -> commits when both released).
+    let probe_idx: u32 = 6u32
+    assert cs.entries[probe_idx.to_u64()].name_key == "key.probe.toggle"
+    assert ctrl_begin_capture(mut cs, probe_idx)
+    assert ctrl_capture_key_press(mut cs, SDL_KEY_LSHIFT, 40u64, "Not Bound") == .Pending
+    assert ctrl_capture_key_press(mut cs, 10i32, 45u64, "Not Bound") == .Pending
+    assert ctrl_capture_key_release(mut cs, 10i32, 50u64, "Not Bound") == .Pending
+    assert ctrl_capture_key_release(mut cs, SDL_KEY_LSHIFT, 55u64, "Not Bound") == .Committed
+    assert cs.entries[probe_idx.to_u64()].key == InputKey { key_type: .Keyboard, code: 10i32 }
+    assert cs.entries[probe_idx.to_u64()].mod_mask == KEYMOD_SHIFT
+    assert cs.entries[probe_idx.to_u64()].key_label == "SHIFT + G"
+
+    // Bare modifier release binds the modifier itself with KEYMOD_NONE.
+    assert ctrl_begin_capture(mut cs, probe_idx)
+    assert ctrl_capture_key_press(mut cs, SDL_KEY_LSHIFT, 60u64, "Not Bound") == .Pending
+    assert ctrl_capture_key_release(mut cs, SDL_KEY_LSHIFT, 65u64, "Not Bound") == .Committed
+    assert cs.entries[probe_idx.to_u64()].key == InputKey { key_type: .Keyboard, code: SDL_KEY_LSHIFT }
+    assert cs.entries[probe_idx.to_u64()].mod_mask == KEYMOD_NONE
+
+    // Reset one.
+    assert ctrl_reset_one(mut cs, 0u32)
+    assert entry_is_default(cs.entries[0u64])
+    assert !ctrl_reset_one(mut cs, 0u32) // already default
+
+    // Two-click Reset All confirmation.
+    assert ctrl_can_reset(cs)
+    let _prev: Vec<KeybindMutation> = ctrl_take_mutations(mut cs)
+    assert !ctrl_press_reset_all(mut cs)
+    assert cs.confirming_reset
+    assert cs.pending_mutations.is_empty()
+    assert ctrl_press_reset_all(mut cs)
+    assert !cs.confirming_reset
+    assert !ctrl_can_reset(cs)
+    let muts: Vec<KeybindMutation> = ctrl_take_mutations(mut cs)
+    assert muts.len() == 2u64
+    assert muts[0u64] == .ResetAll
+    assert muts[1u64] == .SaveOptions
+}
+
+test "model_autocomplete_suggestions_and_accept" {
+    let cs: ControllerState = controller_new()
+    ctrl_load_catalog(mut cs, 1u64, mt_sample_entries(), mt_sample_known())
+    ctrl_on_open(mut cs)
+
+    // Empty query suggests category, key, name in sorted order.
+    assert cs.autocomplete.suggestions.len() == 3u64
+    assert cs.autocomplete.suggestions[0u64].display == "category"
+    assert cs.autocomplete.suggestions[1u64].display == "key"
+    assert cs.autocomplete.suggestions[2u64].display == "name"
+
+    // Accept `category` -> `category:` -> suggests visible categories (no Hidden!).
+    assert ctrl_accept_selected_suggestion(mut cs)
+    assert cs.search_text == "category:"
+    assert cs.autocomplete.suggestions.len() == 3u64
+    assert cs.autocomplete.suggestions[0u64].display == "Gameplay"
+    assert cs.autocomplete.suggestions[1u64].display == "Miscellaneous"
+    assert cs.autocomplete.suggestions[2u64].display == "Movement"
+
+    // `key:le` -> `"Left Button"` (quoted because of space), unbound excluded.
+    ctrl_set_search(mut cs, "key:le", 6u32)
+    assert cs.autocomplete.suggestions.len() == 1u64
+    assert cs.autocomplete.suggestions[0u64].display == "\"Left Button\""
+    assert ctrl_accept_selected_suggestion(mut cs)
+    assert cs.search_text == "key:\"Left Button\" "
+    assert cs.visible_rows.len() == 1u64
+    assert cs.visible_rows[0u64] == .KeyRow { entry_idx: 3u32 }
+}
+
+test "model_randomized_conflict_symmetry_and_csr_invariants" {
+    let seed: u64 = 0x1234_5678_9ABC_DEF0u64
+    let trial: u64 = 0u64
+    while trial < 64u64 {
+        let entries: Vec<KeybindEntry> = Vec.new<KeybindEntry>()
+        let i: u64 = 0u64
+        while i < 16u64 {
+            seed = mt_rng(seed)
+            let kt: KeyType = if (seed & 1u64) == 0u64 { .Keyboard } else { .Mouse }
+            let code: i32 = ((seed >> 2u64) % 6u64).to_i32()
+            let k: InputKey = if kt == .Mouse && code == 0i32 { key_unknown() } else { InputKey { key_type: kt, code } }
+            let e: KeybindEntry = mt_kb("k.${i}", "Bind ${i}", "key.category.t", "T", 0u32, i.to_i32(), k, "kn", "KL")
+            e.context = key_context_from_u8(((seed >> 8u64) % 4u64).to_u8())
+            e.mod_mask = ((seed >> 12u64) % 4u64).to_u16()
+            entries.push(move e)
+            i += 1u64
+        }
+        let cm: ConflictMatrix = conflict_matrix_new()
+        conflict_matrix_rebuild(mut cm, entries)
+        assert cm.offsets.len() == 17u64
+        assert cm.kinds.len() == 16u64
+        let a: u64 = 0u64
+        while a < 16u64 {
+            let cnt: u32 = conflict_count(cm, a)
+            assert (cnt > 0u32) == conflict_has(cm, a)
+            if entry_is_unbound(entries[a]) {
+                assert cnt == 0u32
+            }
+            let k: u32 = 0u32
+            while k < cnt {
+                let .Some(b_u32) = conflict_peer(cm, a, k) else {
+                    assert false
+                    break
+                }
+                let b: u64 = b_u32.to_u64()
+                assert b != a
+                assert classify_pair_conflict(entries[a], entries[b]) == classify_pair_conflict(entries[b], entries[a])
+                assert conflict_has(cm, b)
+                k += 1u32
+            }
+            a += 1u64
+        }
+        trial += 1u64
+    }
+}

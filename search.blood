@@ -1,0 +1,1471 @@
+namespace controlling
+
+// Clean-room, zero-allocation Blood implementation of the Searchables query
+// language (scanner, parser, predicate compiler, syntax formatter, token-range
+// completion resolver, quoting rules, and autocomplete dropdown state).
+//
+// Matches jaredlll08/Searchables 26.4.1 semantics for Controlling's three
+// components: `category`, `key`, and default `name`.
+
+/// Maximum UTF-8 byte length accepted by the search box and query parser.
+pub const MAX_QUERY_BYTES: u32 = 1024u32
+
+/// Maximum tokens produced by `scan_tokens` (including trailing `Eol`).
+pub const MAX_TOKENS: u64 = 128u64
+
+/// Maximum flat AST nodes produced while parsing one search query.
+pub const MAX_EXPR_NODES: u64 = 192u64
+
+/// Maximum compiled `SearchPred` clauses per query.
+pub const MAX_PREDICATES: u64 = 64u64
+
+/// Maximum syntax-highlighting spans emitted per query.
+pub const MAX_FORMAT_SPANS: u64 = 128u64
+
+/// Maximum reduced top-level completion ranges emitted per query.
+pub const MAX_COMP_RANGES: u64 = 64u64
+
+/// Default maximum visible rows in the autocomplete dropdown (matches upstream `7`).
+pub const DEFAULT_MAX_SUGGESTIONS: u32 = 7u32
+
+/// Maximum total suggestions retained in `AutoCompleteState` to bound memory.
+pub const MAX_SUGGESTIONS_TOTAL: u64 = 512u64
+
+/// Maximum recursion depth for nested `a:b:c` or adjacent quoted strings.
+priv const MAX_PARSE_DEPTH: u32 = 32u32
+
+/// Sentinel AST node index meaning "no node".
+priv const NO_NODE: u16 = 0xFFFFu16
+
+/// Searchables syntax highlight color for a valid component key (`#669BBC`, RGBA).
+pub const COLOR_SEARCH_KEY: u32 = 0x669BBCFFu32
+
+/// Searchables syntax highlight color for a valid component term (`#EECC77`, RGBA).
+pub const COLOR_SEARCH_TERM: u32 = 0xEECC77FFu32
+
+/// Searchables syntax highlight color for an invalid key or malformed expression (`#FF0000`, RGBA).
+pub const COLOR_SEARCH_INVALID: u32 = 0xFF0000FFu32
+
+/// Token categories emitted by `scan_tokens` (matches upstream `TokenType`).
+@derive(Copy, Eq)
+pub enum TokenKind {
+    /// Single ASCII `':'` separator.
+    Colon
+    /// Unquoted run of bytes stopping before `' '` or `':'`.
+    Identifier
+    /// Quoted string delimited by `'"'`, `'\''`, or `` '`' `` (may be unclosed at EOF).
+    StringLit
+    /// Single ASCII `' '` separator.
+    Space
+    /// End-of-input sentinel.
+    Eol
+}
+
+/// Byte-offset token pointing into the caller's UTF-8 query buffer.
+@derive(Copy, Eq)
+pub struct Token {
+    /// Token category.
+    pub kind: TokenKind
+    /// Inclusive start byte offset of the raw lexeme (including quotes).
+    pub start: u32
+    /// Exclusive end byte offset of the raw lexeme (including closing quote if present).
+    pub end: u32
+    /// Inclusive start byte offset of the unquoted literal value.
+    pub lit_start: u32
+    /// Exclusive end byte offset of the unquoted literal value.
+    pub lit_end: u32
+}
+
+/// Returns an empty `Eol` token at byte offset `0`.
+@budget(max_heap_allocs: 0)
+pub fn token_empty() -> Token {
+    Token { kind: .Eol, start: 0u32, end: 0u32, lit_start: 0u32, lit_end: 0u32 }
+}
+
+/// Searchable component field registered on Controlling's `SEARCHABLE_KEYBINDINGS`.
+@derive(Copy, Eq)
+pub enum SearchField {
+    /// Default component (`name`): binding display name, or `InputConstants.Key.getName()` in Free Keys.
+    Name
+    /// `category`: localized category label.
+    Category
+    /// `key`: localized bound key label (never matches unbound bindings).
+    Key
+    /// Unrecognized component key (matches all entries; formatted as `Invalid`).
+    Unknown
+}
+
+/// One compiled AND-conjunct predicate referencing a byte slice of the query.
+@derive(Copy, Eq)
+pub struct SearchPred {
+    /// Target component field.
+    pub field: SearchField
+    /// Inclusive start byte offset of the unquoted search term in the query.
+    pub val_start: u32
+    /// Exclusive end byte offset of the unquoted search term in the query.
+    pub val_end: u32
+}
+
+/// Returns an empty `Unknown` predicate.
+@budget(max_heap_allocs: 0)
+pub fn search_pred_empty() -> SearchPred {
+    SearchPred { field: .Unknown, val_start: 0u32, val_end: 0u32 }
+}
+
+/// Syntax-highlight style assigned by the Searchables formatter.
+@derive(Copy, Eq)
+pub enum FormatStyle {
+    /// Default unstyled text.
+    Plain
+    /// Valid component key (`#669BBC`).
+    Key
+    /// Valid component term (`#EECC77`).
+    Term
+    /// Invalid component key or malformed `ComponentExpression` (`#FF0000`, underlined).
+    Invalid
+}
+
+/// Styled byte range inside the query string.
+@derive(Copy, Eq)
+pub struct FormatSpan {
+    /// Inclusive start byte offset.
+    pub start: u32
+    /// Exclusive end byte offset.
+    pub end: u32
+    /// Assigned style.
+    pub style: FormatStyle
+}
+
+/// Returns an empty `Plain` format span.
+@budget(max_heap_allocs: 0)
+pub fn format_span_empty() -> FormatSpan {
+    FormatSpan { start: 0u32, end: 0u32, style: .Plain }
+}
+
+/// Reduced top-level token range for cursor-aware autocomplete.
+@derive(Copy, Eq)
+pub struct CompRange {
+    /// Inclusive start byte offset of the whole token/component expression.
+    pub start: u32
+    /// Exclusive end byte offset of the whole token/component expression.
+    pub end: u32
+    /// `true` when this range represents a `key:term` component expression.
+    pub is_component: bool
+    /// `true` when the component is a simple `Literal:Literal` (not `a:b:c` or `a:'b'c`).
+    pub is_simple_component: bool
+    /// Exclusive end byte offset of the key subrange (equals colon start) when `is_component`.
+    pub key_end: u32
+    /// Exclusive end byte offset of the colon subrange (equals term start) when `is_component`.
+    pub colon_end: u32
+}
+
+/// Returns an empty `CompRange` at byte offset `0`.
+@budget(max_heap_allocs: 0)
+pub fn comp_range_empty() -> CompRange {
+    CompRange {
+        start: 0u32
+        end: 0u32
+        is_component: false
+        is_simple_component: false
+        key_end: 0u32
+        colon_end: 0u32
+    }
+}
+
+/// Completion query derived from the parsed `CompRange` at the caret byte offset.
+@derive(Copy, Eq)
+pub enum CompletionTarget {
+    /// No suggestions apply at the current cursor offset.
+    None
+    /// Suggest component names (`category`, `key`, `name`) matching `query[prefix_start..prefix_end]`.
+    Component {
+        prefix_start: u32
+        prefix_end: u32
+        rep_start: u32
+        rep_end: u32
+    }
+    /// Suggest values for `field` matching `query[prefix_start..prefix_end]` (leading quote stripped).
+    Term {
+        field: SearchField
+        comp_start: u32
+        comp_end: u32
+        prefix_start: u32
+        prefix_end: u32
+        rep_start: u32
+        rep_end: u32
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ExprKind {
+    Literal
+    Component
+    Grouping
+    Paired
+}
+
+@derive(Copy, Eq)
+priv struct ExprNode {
+    priv kind: ExprKind
+    priv left: u16
+    priv right: u16
+    priv start: u32
+    priv end: u32
+    priv lit_start: u32
+    priv lit_end: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn expr_node_empty() -> ExprNode {
+    ExprNode {
+        kind: .Literal
+        left: NO_NODE
+        right: NO_NODE
+        start: 0u32
+        end: 0u32
+        lit_start: 0u32
+        lit_end: 0u32
+    }
+}
+
+/// Pre-allocated scratch storage for zero-allocation query scanning, parsing,
+/// predicate extraction, formatting, and completion-range analysis.
+///
+/// Store inside a boxed `LiveState` rather than on a hook stack frame.
+pub struct SearchScratch {
+    /// Scanned tokens (`0..token_count`).
+    pub tokens: [Token; 128]
+    /// Number of valid entries in `tokens`.
+    pub token_count: u32
+    /// Flat AST arena (`0..node_count`).
+    priv nodes: [ExprNode; 192]
+    /// Number of valid entries in `nodes`.
+    priv node_count: u32
+    /// Root AST node index, or `NO_NODE` when the query is empty.
+    priv root: u16
+    /// Current parser cursor index in `tokens`.
+    priv cur: u32
+    /// `true` when the query was truncated due to byte/token/node/depth caps.
+    pub truncated: bool
+    /// Effective parsed byte length of the query (clamped to `MAX_QUERY_BYTES` on a UTF-8 boundary).
+    pub parsed_len: u32
+    /// Compiled AND-conjunct predicates (`0..pred_count`).
+    pub preds: [SearchPred; 64]
+    /// Number of valid entries in `preds`.
+    pub pred_count: u32
+    /// Syntax-highlight spans (`0..span_count`).
+    pub spans: [FormatSpan; 128]
+    /// Number of valid entries in `spans`.
+    pub span_count: u32
+    /// Reduced top-level completion ranges (`0..range_count`).
+    pub ranges: [CompRange; 64]
+    /// Number of valid entries in `ranges`.
+    pub range_count: u32
+}
+
+/// Constructs an empty, ready-to-reuse `SearchScratch`.
+pub fn search_scratch_new() -> SearchScratch {
+    SearchScratch {
+        tokens: [token_empty(); 128]
+        token_count: 0u32
+        nodes: [expr_node_empty(); 192]
+        node_count: 0u32
+        root: NO_NODE
+        cur: 0u32
+        truncated: false
+        parsed_len: 0u32
+        preds: [search_pred_empty(); 64]
+        pred_count: 0u32
+        spans: [format_span_empty(); 128]
+        span_count: 0u32
+        ranges: [comp_range_empty(); 64]
+        range_count: 0u32
+    }
+}
+
+/// Returns `true` when `b` is one of Searchables' three quote delimiters (`'`, `"`, `` ` ``).
+@budget(max_heap_allocs: 0)
+pub fn is_quote_byte(b: u8) -> bool {
+    b == '\'' || b == '"' || b == '`'
+}
+
+/// Returns the largest UTF-8 character boundary `<= min(pos, raw.len())`.
+@budget(max_heap_allocs: 0)
+pub fn floor_utf8_boundary(raw: [u8], pos: u64) -> u64 {
+    let n: u64 = raw.len()
+    let p: u64 = if pos > n { n } else { pos }
+    while p > 0u64 && p < n && (raw[p] & 0xC0u8) == 0x80u8 {
+        p -= 1u64
+    }
+    p
+}
+
+/// Decodes one UTF-8 scalar value starting at `raw[pos]` (bounded by `end`),
+/// returning `(codepoint, next_pos)`. Invalid sequences advance by 1 byte and yield `0xFFFD`.
+@budget(max_heap_allocs: 0)
+priv fn decode_utf8_at(raw: [u8], pos: u64, end: u64) -> (u32, u64) {
+    if pos >= end {
+        return (0u32, end)
+    }
+    let b0: u8 = raw[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), pos + 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < end {
+        let b1: u8 = raw[pos + 1u64]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            if cp >= 0x80u32 {
+                return (cp, pos + 2u64)
+            }
+        }
+    } else if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < end {
+        let b1: u8 = raw[pos + 1u64]
+        let b2: u8 = raw[pos + 2u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            if cp >= 0x800u32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+                return (cp, pos + 3u64)
+            }
+        }
+    } else if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < end {
+        let b1: u8 = raw[pos + 1u64]
+        let b2: u8 = raw[pos + 2u64]
+        let b3: u8 = raw[pos + 3u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                return (cp, pos + 4u64)
+            }
+        }
+    }
+    (0xFFFDu32, pos + 1u64)
+}
+
+/// Zero-allocation simple lowercase fold covering ASCII, Latin-1 Supplement,
+/// Latin Extended-A alternating pairs, Greek, and Cyrillic (including `Ё`/`І`/`Ї`/`Є`/`Ґ`).
+@budget(max_heap_allocs: 0)
+pub fn fold_lower_cp(cp: u32) -> u32 {
+    if cp >= 0x41u32 && cp <= 0x5Au32 {
+        return cp + 0x20u32
+    }
+    if cp < 0x80u32 {
+        return cp
+    }
+    if (cp >= 0xC0u32 && cp <= 0xD6u32) || (cp >= 0xD8u32 && cp <= 0xDEu32) {
+        return cp + 0x20u32
+    }
+    if cp >= 0x0100u32 && cp <= 0x012Eu32 && (cp & 1u32) == 0u32 {
+        return cp + 1u32
+    }
+    if cp >= 0x0132u32 && cp <= 0x0136u32 && (cp & 1u32) == 0u32 {
+        return cp + 1u32
+    }
+    if cp >= 0x0139u32 && cp <= 0x0147u32 && (cp & 1u32) == 1u32 {
+        return cp + 1u32
+    }
+    if cp >= 0x014Au32 && cp <= 0x0176u32 && (cp & 1u32) == 0u32 {
+        return cp + 1u32
+    }
+    if cp == 0x0178u32 {
+        return 0x00FFu32
+    }
+    if cp >= 0x0179u32 && cp <= 0x017Du32 && (cp & 1u32) == 1u32 {
+        return cp + 1u32
+    }
+    if cp >= 0x0391u32 && cp <= 0x03ABu32 && cp != 0x03A2u32 {
+        return cp + 0x20u32
+    }
+    if cp >= 0x0400u32 && cp <= 0x040Fu32 {
+        return cp + 0x50u32
+    }
+    if cp >= 0x0410u32 && cp <= 0x042Fu32 {
+        return cp + 0x20u32
+    }
+    if cp == 0x0490u32 {
+        return 0x0491u32
+    }
+    cp
+}
+
+/// Returns `true` when `haystack` starts with `needle[n_start..n_end]` ignoring case (zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn starts_with_ci_slice(haystack: [u8], needle: [u8], n_start: u64, n_end: u64) -> bool {
+    let ne: u64 = if n_end > needle.len() { needle.len() } else { n_end }
+    if n_start >= ne {
+        return true
+    }
+    let he: u64 = haystack.len()
+    let hi: u64 = 0u64
+    let ni: u64 = n_start
+    while ni < ne {
+        if hi >= he {
+            return false
+        }
+        let (hc, hnext): (u32, u64) = decode_utf8_at(haystack, hi, he)
+        let (nc, nnext): (u32, u64) = decode_utf8_at(needle, ni, ne)
+        if fold_lower_cp(hc) != fold_lower_cp(nc) {
+            return false
+        }
+        hi = hnext
+        ni = nnext
+    }
+    true
+}
+
+/// Returns `true` when `haystack` contains `needle[n_start..n_end]` ignoring case (zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn contains_ci_slice(haystack: [u8], needle: [u8], n_start: u64, n_end: u64) -> bool {
+    let ne: u64 = if n_end > needle.len() { needle.len() } else { n_end }
+    if n_start >= ne {
+        return true
+    }
+    let he: u64 = haystack.len()
+    if he == 0u64 {
+        return false
+    }
+    let (first_nc_raw, first_nnext): (u32, u64) = decode_utf8_at(needle, n_start, ne)
+    let first_nc: u32 = fold_lower_cp(first_nc_raw)
+    let pos: u64 = 0u64
+    while pos < he {
+        let (hc, hnext): (u32, u64) = decode_utf8_at(haystack, pos, he)
+        if fold_lower_cp(hc) == first_nc {
+            let hi: u64 = hnext
+            let ni: u64 = first_nnext
+            let matched: bool = true
+            while ni < ne {
+                if hi >= he {
+                    matched = false
+                    break
+                }
+                let (hc2, hnext2): (u32, u64) = decode_utf8_at(haystack, hi, he)
+                let (nc2, nnext2): (u32, u64) = decode_utf8_at(needle, ni, ne)
+                if fold_lower_cp(hc2) != fold_lower_cp(nc2) {
+                    matched = false
+                    break
+                }
+                hi = hnext2
+                ni = nnext2
+            }
+            if matched {
+                return true
+            }
+        }
+        pos = hnext
+    }
+    false
+}
+
+/// Returns `true` when `raw[start..end]` equals `lit` byte-for-byte (zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn bytes_eq_str(raw: [u8], start: u64, end: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if end < start || end > raw.len() || (end - start) != lb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lb.len() {
+        if raw[start + i] != lb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Resolves a case-sensitive component name (`category`, `key`, `name`) to `SearchField`.
+@budget(max_heap_allocs: 0)
+pub fn resolve_search_field(raw: [u8], start: u64, end: u64) -> SearchField {
+    if bytes_eq_str(raw, start, end, "name") {
+        .Name
+    } else if bytes_eq_str(raw, start, end, "category") {
+        .Category
+    } else if bytes_eq_str(raw, start, end, "key") {
+        .Key
+    } else {
+        .Unknown
+    }
+}
+
+/// Returns the canonical lowercase key name for a known `SearchField` (or `""` for `Unknown`).
+@budget(max_heap_allocs: 0)
+pub fn search_field_name(field: SearchField) -> str {
+    match field {
+        .Category => "category",
+        .Key => "key",
+        .Name => "name",
+        .Unknown => "",
+    }
+}
+
+/// Lexicographical UTF-8 byte comparison matching `String.compareTo` on BMP/ASCII text (zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let al: u64 = ab.len()
+    let bl: u64 = bb.len()
+    let lim: u64 = if al < bl { al } else { bl }
+    let i: u64 = 0u64
+    while i < lim {
+        if ab[i] < bb[i] {
+            return .Less
+        }
+        if ab[i] > bb[i] {
+            return .Greater
+        }
+        i += 1u64
+    }
+    if al < bl {
+        .Less
+    } else if al > bl {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Scans `raw[0..limit]` into `out`, always appending a trailing `Eol` token when `out.len() > 0`.
+///
+/// Returns `(token_count, truncated)`. Matches upstream `SLScanner` exactly.
+@budget(max_heap_allocs: 0)
+pub fn scan_tokens(raw: [u8], limit: u64, mut out: [Token]) -> (u32, bool) {
+    let cap: u64 = out.len()
+    if cap == 0u64 {
+        return (0u32, limit > 0u64)
+    }
+    let n: u64 = if limit > raw.len() { raw.len() } else { limit }
+    let cur: u64 = 0u64
+    let start: u64 = 0u64
+    let count: u64 = 0u64
+    let truncated: bool = false
+
+    while cur < n {
+        if count + 1u64 >= cap {
+            truncated = true
+            break
+        }
+        start = cur
+        let c: u8 = raw[cur]
+        cur += 1u64
+        if c == ' ' {
+            out[count] = Token {
+                kind: .Space
+                start: start.to_u32()
+                end: cur.to_u32()
+                lit_start: start.to_u32()
+                lit_end: cur.to_u32()
+            }
+            count += 1u64
+        } else if c == ':' {
+            out[count] = Token {
+                kind: .Colon
+                start: start.to_u32()
+                end: cur.to_u32()
+                lit_start: start.to_u32()
+                lit_end: cur.to_u32()
+            }
+            count += 1u64
+        } else if is_quote_byte(c) {
+            while cur < n && raw[cur] != c {
+                cur += 1u64
+            }
+            let lit_s: u64 = start + 1u64
+            let lit_e: u64 = cur
+            if cur < n {
+                cur += 1u64
+            }
+            out[count] = Token {
+                kind: .StringLit
+                start: start.to_u32()
+                end: cur.to_u32()
+                lit_start: lit_s.to_u32()
+                lit_end: lit_e.to_u32()
+            }
+            count += 1u64
+        } else {
+            while cur < n && raw[cur] != ' ' && raw[cur] != ':' {
+                cur += 1u64
+            }
+            out[count] = Token {
+                kind: .Identifier
+                start: start.to_u32()
+                end: cur.to_u32()
+                lit_start: start.to_u32()
+                lit_end: cur.to_u32()
+            }
+            count += 1u64
+        }
+    }
+
+    out[count] = Token {
+        kind: .Eol
+        start: cur.to_u32()
+        end: cur.to_u32()
+        lit_start: cur.to_u32()
+        lit_end: cur.to_u32()
+    }
+    count += 1u64
+    (count.to_u32(), truncated)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_peek(sc: SearchScratch) -> Token {
+    let idx: u64 = sc.cur.to_u64()
+    if idx < sc.token_count.to_u64() && idx < MAX_TOKENS {
+        sc.tokens[idx]
+    } else {
+        Token { kind: .Eol, start: sc.parsed_len, end: sc.parsed_len, lit_start: sc.parsed_len, lit_end: sc.parsed_len }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_advance(mut sc: SearchScratch) -> Token {
+    let t: Token = sc_peek(sc)
+    if t.kind != .Eol && sc.cur + 1u32 < sc.token_count {
+        sc.cur += 1u32
+    }
+    t
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_alloc(mut sc: SearchScratch, node: ExprNode) -> u16 {
+    let idx: u64 = sc.node_count.to_u64()
+    if idx >= MAX_EXPR_NODES {
+        sc.truncated = true
+        return NO_NODE
+    }
+    sc.nodes[idx] = node
+    sc.node_count += 1u32
+    idx.to_u16()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_alloc_lit(mut sc: SearchScratch, start: u32, end: u32, lit_start: u32, lit_end: u32) -> u16 {
+    sc_alloc(mut sc, ExprNode {
+        kind: .Literal
+        left: NO_NODE
+        right: NO_NODE
+        start
+        end
+        lit_start
+        lit_end
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_node_start(sc: SearchScratch, idx: u16, fallback: u32) -> u32 {
+    if idx != NO_NODE && idx.to_u64() < sc.node_count.to_u64() {
+        sc.nodes[idx.to_u64()].start
+    } else {
+        fallback
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_node_end(sc: SearchScratch, idx: u16, fallback: u32) -> u32 {
+    if idx != NO_NODE && idx.to_u64() < sc.node_count.to_u64() {
+        sc.nodes[idx.to_u64()].end
+    } else {
+        fallback
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_parse_grouping(mut sc: SearchScratch, depth: u32) -> u16 {
+    let expr: u16 = sc_parse_literal(mut sc, depth)
+    while sc_peek(sc).kind == .Space {
+        let sp: Token = sc_advance(mut sc)
+        let right: u16 = sc_parse_literal(mut sc, depth)
+        let s: u32 = sc_node_start(sc, expr, sp.start)
+        let e: u32 = sc_node_end(sc, right, sp.end)
+        let next: u16 = sc_alloc(mut sc, ExprNode {
+            kind: .Grouping
+            left: expr
+            right
+            start: s
+            end: e
+            lit_start: sp.start
+            lit_end: sp.end
+        })
+        if next == NO_NODE {
+            break
+        }
+        expr = next
+    }
+    expr
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_parse_literal(mut sc: SearchScratch, depth: u32) -> u16 {
+    let p0: Token = sc_peek(sc)
+    if depth >= MAX_PARSE_DEPTH {
+        sc.truncated = true
+        return sc_alloc_lit(mut sc, p0.start, p0.start, p0.start, p0.start)
+    }
+    if p0.kind == .Colon {
+        let col: Token = sc_advance(mut sc)
+        if sc_peek(sc).kind == .Identifier {
+            let ident: Token = sc_advance(mut sc)
+            let first: u16 = sc_alloc_lit(mut sc, col.start, col.end, col.lit_start, col.lit_end)
+            let second: u16 = sc_alloc_lit(mut sc, ident.start, ident.end, ident.lit_start, ident.lit_end)
+            return sc_alloc(mut sc, ExprNode {
+                kind: .Paired
+                left: first
+                right: second
+                start: col.start
+                end: ident.end
+                lit_start: col.start
+                lit_end: ident.end
+            })
+        }
+        // Match upstream SLParser fallthrough after a bare colon not followed by an identifier.
+    }
+    let p1: Token = sc_peek(sc)
+    if p1.kind == .Identifier {
+        let ident: Token = sc_advance(mut sc)
+        if sc_peek(sc).kind == .Colon {
+            let col: Token = sc_advance(mut sc)
+            let left: u16 = sc_alloc_lit(mut sc, ident.start, ident.end, ident.lit_start, ident.lit_end)
+            let right: u16 = sc_parse_literal(mut sc, depth + 1u32)
+            let e: u32 = sc_node_end(sc, right, col.end)
+            return sc_alloc(mut sc, ExprNode {
+                kind: .Component
+                left
+                right
+                start: ident.start
+                end: e
+                lit_start: col.start
+                lit_end: col.end
+            })
+        }
+        return sc_alloc_lit(mut sc, ident.start, ident.end, ident.lit_start, ident.lit_end)
+    }
+    if p1.kind == .StringLit {
+        let st: Token = sc_advance(mut sc)
+        let lit: u16 = sc_alloc_lit(mut sc, st.start, st.end, st.lit_start, st.lit_end)
+        let after: Token = sc_peek(sc)
+        if after.kind != .Space && after.kind != .Eol {
+            let rest: u16 = sc_parse_grouping(mut sc, depth + 1u32)
+            let e: u32 = sc_node_end(sc, rest, st.end)
+            return sc_alloc(mut sc, ExprNode {
+                kind: .Paired
+                left: lit
+                right: rest
+                start: st.start
+                end: e
+                lit_start: st.start
+                lit_end: e
+            })
+        }
+        return lit
+    }
+    sc_alloc_lit(mut sc, p1.start, p1.start, p1.start, p1.start)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_push_pred(mut sc: SearchScratch, pred: SearchPred) {
+    let i: u64 = sc.pred_count.to_u64()
+    if i < MAX_PREDICATES {
+        sc.preds[i] = pred
+        sc.pred_count += 1u32
+    } else {
+        sc.truncated = true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_push_span(mut sc: SearchScratch, start: u32, end: u32, style: FormatStyle) {
+    if end <= start {
+        return
+    }
+    let i: u64 = sc.span_count.to_u64()
+    if i < MAX_FORMAT_SPANS {
+        sc.spans[i] = FormatSpan { start, end, style }
+        sc.span_count += 1u32
+    } else {
+        sc.truncated = true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_push_range(mut sc: SearchScratch, r: CompRange) {
+    let i: u64 = sc.range_count.to_u64()
+    if i < MAX_COMP_RANGES {
+        sc.ranges[i] = r
+        sc.range_count += 1u32
+    } else {
+        sc.truncated = true
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_is_literal(sc: SearchScratch, idx: u16) -> bool {
+    idx != NO_NODE && idx.to_u64() < sc.node_count.to_u64() && sc.nodes[idx.to_u64()].kind == .Literal
+}
+
+/// Explicit-stack iterative `ContextVisitor` (never overflows the JVM render-thread stack).
+@budget(max_heap_allocs: 0)
+priv fn sc_visit_context(mut sc: SearchScratch, raw: [u8]) {
+    if sc.root == NO_NODE {
+        return
+    }
+    let stack: [u16; 192] = [NO_NODE; 192]
+    let sp: u64 = 0u64
+    stack[sp] = sc.root
+    sp += 1u64
+    while sp > 0u64 {
+        sp -= 1u64
+        let idx: u16 = stack[sp]
+        if idx == NO_NODE || idx.to_u64() >= sc.node_count.to_u64() {
+            continue
+        }
+        let node: ExprNode = sc.nodes[idx.to_u64()]
+        match node.kind {
+            .Grouping => {
+                if node.right != NO_NODE && sp < 192u64 {
+                    stack[sp] = node.right
+                    sp += 1u64
+                }
+                if node.left != NO_NODE && sp < 192u64 {
+                    stack[sp] = node.left
+                    sp += 1u64
+                }
+            },
+            .Paired => {
+                if node.right != NO_NODE && sp < 192u64 {
+                    stack[sp] = node.right
+                    sp += 1u64
+                }
+                if node.left != NO_NODE && sp < 192u64 {
+                    stack[sp] = node.left
+                    sp += 1u64
+                }
+            },
+            .Component => {
+                // Match upstream ContextVisitor: only Literal:Literal emits a SearchComponent.
+                if sc_is_literal(sc, node.left) && sc_is_literal(sc, node.right) {
+                    let ln: ExprNode = sc.nodes[node.left.to_u64()]
+                    let rn: ExprNode = sc.nodes[node.right.to_u64()]
+                    let field: SearchField = resolve_search_field(raw, ln.lit_start.to_u64(), ln.lit_end.to_u64())
+                    sc_push_pred(mut sc, SearchPred { field, val_start: rn.lit_start, val_end: rn.lit_end })
+                }
+            },
+            .Literal => {
+                sc_push_pred(mut sc, SearchPred { field: .Name, val_start: node.lit_start, val_end: node.lit_end })
+            },
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct FmtTask {
+    priv is_sep: bool
+    priv is_key: bool
+    priv valid: bool
+    priv style: FormatStyle
+    priv node: u16
+    priv sep_start: u32
+    priv sep_end: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fmt_task_empty() -> FmtTask {
+    FmtTask { is_sep: false, is_key: false, valid: true, style: .Plain, node: NO_NODE, sep_start: 0u32, sep_end: 0u32 }
+}
+
+/// Explicit-stack iterative `FormattingVisitor` matching upstream `FormattingConstants`.
+@budget(max_heap_allocs: 0)
+priv fn sc_visit_format(mut sc: SearchScratch, raw: [u8]) {
+    if sc.root == NO_NODE {
+        return
+    }
+    let stack: [FmtTask; 256] = [fmt_task_empty(); 256]
+    let sp: u64 = 0u64
+    stack[sp] = FmtTask { is_sep: false, is_key: false, valid: true, style: .Plain, node: sc.root, sep_start: 0u32, sep_end: 0u32 }
+    sp += 1u64
+    while sp > 0u64 {
+        sp -= 1u64
+        let task: FmtTask = stack[sp]
+        if task.is_sep {
+            sc_push_span(mut sc, task.sep_start, task.sep_end, task.style)
+            continue
+        }
+        if task.node == NO_NODE || task.node.to_u64() >= sc.node_count.to_u64() {
+            continue
+        }
+        let node: ExprNode = sc.nodes[task.node.to_u64()]
+        match node.kind {
+            .Grouping => {
+                if node.right != NO_NODE && sp < 256u64 {
+                    stack[sp] = FmtTask { is_sep: false, is_key: task.is_key, valid: task.valid, style: task.style, node: node.right, sep_start: 0u32, sep_end: 0u32 }
+                    sp += 1u64
+                }
+                if sp < 256u64 {
+                    stack[sp] = FmtTask { is_sep: true, is_key: false, valid: task.valid, style: task.style, node: NO_NODE, sep_start: node.lit_start, sep_end: node.lit_end }
+                    sp += 1u64
+                }
+                if node.left != NO_NODE && sp < 256u64 {
+                    stack[sp] = FmtTask { is_sep: false, is_key: task.is_key, valid: task.valid, style: task.style, node: node.left, sep_start: 0u32, sep_end: 0u32 }
+                    sp += 1u64
+                }
+            },
+            .Component => {
+                let valid: bool = task.valid && sc_is_literal(sc, node.left) && sc_is_literal(sc, node.right)
+                let key_style: FormatStyle = if valid { .Key } else { .Invalid }
+                let sep_style: FormatStyle = if valid { task.style } else { .Invalid }
+                let term_style: FormatStyle = if valid { .Term } else { .Invalid }
+                if node.right != NO_NODE && sp < 256u64 {
+                    stack[sp] = FmtTask { is_sep: false, is_key: false, valid, style: term_style, node: node.right, sep_start: 0u32, sep_end: 0u32 }
+                    sp += 1u64
+                }
+                if sp < 256u64 {
+                    stack[sp] = FmtTask { is_sep: true, is_key: false, valid, style: sep_style, node: NO_NODE, sep_start: node.lit_start, sep_end: node.lit_end }
+                    sp += 1u64
+                }
+                if node.left != NO_NODE && sp < 256u64 {
+                    stack[sp] = FmtTask { is_sep: false, is_key: true, valid, style: key_style, node: node.left, sep_start: 0u32, sep_end: 0u32 }
+                    sp += 1u64
+                }
+            },
+            .Paired => {
+                if node.right != NO_NODE && sp < 256u64 {
+                    stack[sp] = FmtTask { is_sep: false, is_key: task.is_key, valid: task.valid, style: task.style, node: node.right, sep_start: 0u32, sep_end: 0u32 }
+                    sp += 1u64
+                }
+                if node.left != NO_NODE && sp < 256u64 {
+                    stack[sp] = FmtTask { is_sep: false, is_key: task.is_key, valid: task.valid, style: task.style, node: node.left, sep_start: 0u32, sep_end: 0u32 }
+                    sp += 1u64
+                }
+            },
+            .Literal => {
+                let st: FormatStyle = if !task.valid {
+                    .Invalid
+                } else if task.is_key && resolve_search_field(raw, node.lit_start.to_u64(), node.lit_end.to_u64()) == .Unknown {
+                    .Invalid
+                } else {
+                    task.style
+                }
+                sc_push_span(mut sc, node.start, node.end, st)
+            },
+        }
+    }
+}
+
+/// Explicit-stack iterative `CompletionVisitor` emitting reduced outermost `CompRange`s.
+@budget(max_heap_allocs: 0)
+priv fn sc_visit_completion(mut sc: SearchScratch) {
+    if sc.root == NO_NODE {
+        return
+    }
+    let stack: [u16; 192] = [NO_NODE; 192]
+    let sp: u64 = 0u64
+    stack[sp] = sc.root
+    sp += 1u64
+    while sp > 0u64 {
+        sp -= 1u64
+        let idx: u16 = stack[sp]
+        if idx == NO_NODE || idx.to_u64() >= sc.node_count.to_u64() {
+            continue
+        }
+        let node: ExprNode = sc.nodes[idx.to_u64()]
+        match node.kind {
+            .Grouping => {
+                if node.right != NO_NODE && sp < 192u64 {
+                    stack[sp] = node.right
+                    sp += 1u64
+                }
+                if node.left != NO_NODE && sp < 192u64 {
+                    stack[sp] = node.left
+                    sp += 1u64
+                }
+            },
+            .Component => {
+                let simple: bool = sc_is_literal(sc, node.left) && sc_is_literal(sc, node.right)
+                sc_push_range(mut sc, CompRange {
+                    start: node.start
+                    end: node.end
+                    is_component: true
+                    is_simple_component: simple
+                    key_end: node.lit_start
+                    colon_end: node.lit_end
+                })
+            },
+            .Paired => {
+                sc_push_range(mut sc, CompRange {
+                    start: node.start
+                    end: node.end
+                    is_component: false
+                    is_simple_component: false
+                    key_end: node.end
+                    colon_end: node.end
+                })
+            },
+            .Literal => {
+                sc_push_range(mut sc, CompRange {
+                    start: node.start
+                    end: node.end
+                    is_component: false
+                    is_simple_component: false
+                    key_end: node.end
+                    colon_end: node.end
+                })
+            },
+        }
+    }
+}
+
+/// Scans, parses, and populates predicates, syntax-highlight spans, and completion
+/// ranges for `query` inside `sc` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn parse_query(query: str, mut sc: SearchScratch) {
+    let raw: [u8] = query
+    let max_b: u64 = MAX_QUERY_BYTES.to_u64()
+    let len_trunc: bool = raw.len() > max_b
+    let lim: u64 = if len_trunc { floor_utf8_boundary(raw, max_b) } else { raw.len() }
+
+    sc.token_count = 0u32
+    sc.node_count = 0u32
+    sc.root = NO_NODE
+    sc.cur = 0u32
+    sc.truncated = len_trunc
+    sc.parsed_len = lim.to_u32()
+    sc.pred_count = 0u32
+    sc.span_count = 0u32
+    sc.range_count = 0u32
+
+    let (tc, tok_trunc): (u32, bool) = scan_tokens(raw, lim, mut sc.tokens)
+    sc.token_count = tc
+    if tok_trunc {
+        sc.truncated = true
+    }
+    if tc <= 1u32 && sc.tokens[0u64].kind == .Eol {
+        return
+    }
+    sc.root = sc_parse_grouping(mut sc, 0u32)
+    sc_visit_context(mut sc, raw)
+    sc_visit_format(mut sc, raw)
+    sc_visit_completion(mut sc)
+}
+
+/// Computes the `CompletionTarget` for `cursor_byte` against a previously parsed `sc`.
+///
+/// Matches upstream `SearchableType.getSuggestionsFor` and `CompletionVisitor.rangeAt`.
+@budget(max_heap_allocs: 0)
+pub fn completion_target_at(query: str, sc: SearchScratch, cursor_byte: u32) -> CompletionTarget {
+    let raw: [u8] = query
+    let lim: u64 = sc.parsed_len.to_u64()
+    let pos_u64: u64 = floor_utf8_boundary(raw, if cursor_byte.to_u64() > lim { lim } else { cursor_byte.to_u64() })
+    let pos: u32 = pos_u64.to_u32()
+
+    // Empty query -> TokenRange.EMPTY (0..0) -> suggest all component names at pos 0.
+    let rc: u64 = sc.range_count.to_u64()
+    let found: bool = false
+    let r: CompRange = comp_range_empty()
+    let i: u64 = 0u64
+    while i < rc {
+        let cand: CompRange = sc.ranges[i]
+        if cand.start <= pos && pos <= cand.end {
+            r = cand
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        if pos == 0u32 && lim == 0u64 {
+            return .Component { prefix_start: 0u32, prefix_end: 0u32, rep_start: 0u32, rep_end: 0u32 }
+        }
+        return .None
+    }
+
+    if !r.is_component {
+        return .Component {
+            prefix_start: r.start
+            prefix_end: pos
+            rep_start: r.start
+            rep_end: r.end
+        }
+    }
+
+    // Subrange 0: [r.start, r.key_end] -> component name.
+    if pos <= r.key_end {
+        return .Component {
+            prefix_start: r.start
+            prefix_end: pos
+            rep_start: r.start
+            rep_end: r.end
+        }
+    }
+    let field: SearchField = resolve_search_field(raw, r.start.to_u64(), r.key_end.to_u64())
+    if field == .Unknown {
+        return .None
+    }
+    // Subrange 1: [r.key_end, r.colon_end] -> cursor immediately after ':' -> empty term prefix.
+    if pos <= r.colon_end {
+        return .Term {
+            field
+            comp_start: r.start
+            comp_end: r.key_end
+            prefix_start: r.colon_end
+            prefix_end: r.colon_end
+            rep_start: r.start
+            rep_end: r.end
+        }
+    }
+    // Subrange 2: [r.colon_end, r.end] -> strip optional leading quote delimiter.
+    if !r.is_simple_component {
+        return .None
+    }
+    let p_start: u32 = if r.colon_end < pos && is_quote_byte(raw[r.colon_end.to_u64()]) {
+        r.colon_end + 1u32
+    } else {
+        r.colon_end
+    }
+    .Term {
+        field
+        comp_start: r.start
+        comp_end: r.key_end
+        prefix_start: p_start
+        prefix_end: pos
+        rep_start: r.start
+        rep_end: r.end
+    }
+}
+
+/// Evaluates all compiled predicates in `sc` against one entry's optional fields (zero-alloc).
+///
+/// Pass `has_name = false`, `has_category = false`, or `has_key = false` when a
+/// component is absent for that entry (for example `has_key = false` on unbound bindings).
+@budget(max_heap_allocs: 0)
+pub fn query_matches_fields(
+    query: str,
+    sc: SearchScratch,
+    has_name: bool,
+    name: str,
+    has_category: bool,
+    category: str,
+    has_key: bool,
+    key_label: str,
+) -> bool {
+    let q: [u8] = query
+    let nb: [u8] = name
+    let cb: [u8] = category
+    let kb: [u8] = key_label
+    let pc: u64 = sc.pred_count.to_u64()
+    let i: u64 = 0u64
+    while i < pc {
+        let p: SearchPred = sc.preds[i]
+        let vs: u64 = p.val_start.to_u64()
+        let ve: u64 = p.val_end.to_u64()
+        let ok: bool = match p.field {
+            .Name => has_name && contains_ci_slice(nb, q, vs, ve),
+            .Category => has_category && contains_ci_slice(cb, q, vs, ve),
+            .Key => has_key && contains_ci_slice(kb, q, vs, ve),
+            .Unknown => true,
+        }
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `s` can be represented as a Searchables suggestion
+/// (contains fewer than all 3 quote delimiters `'`, `"`, `` ` ``).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_suggestion(s: str) -> bool {
+    let raw: [u8] = s
+    let has_sq: bool = false
+    let has_dq: bool = false
+    let has_bt: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == '\'' {
+            has_sq = true
+        } else if b == '"' {
+            has_dq = true
+        } else if b == '`' {
+            has_bt = true
+        }
+        i += 1u64
+    }
+    !(has_sq && has_dq && has_bt)
+}
+
+/// Wraps `s` in the first absent quote delimiter (`"`, `'`, `` ` ``) when `s`
+/// contains a space or any quote character (matches `SearchablesConstants.QUOTE`).
+///
+/// Returns `s.clone()` unchanged when no quoting is needed or if all 3 quotes occur
+/// (callers should filter with `is_valid_suggestion` first).
+pub fn quote_suggestion(s: str) -> str {
+    let raw: [u8] = s
+    let has_space: bool = false
+    let has_sq: bool = false
+    let has_dq: bool = false
+    let has_bt: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == ' ' {
+            has_space = true
+        } else if b == '\'' {
+            has_sq = true
+        } else if b == '"' {
+            has_dq = true
+        } else if b == '`' {
+            has_bt = true
+        }
+        i += 1u64
+    }
+    if !has_space && !has_sq && !has_dq && !has_bt {
+        return s.clone()
+    }
+    let q: u8 = if !has_dq {
+        '"'
+    } else if !has_sq {
+        '\''
+    } else if !has_bt {
+        '`'
+    } else {
+        return s.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    out.push_byte(q)
+    out.push_str(s)
+    out.push_byte(q)
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// One autocomplete item displayed in the dropdown (matches upstream `CompletionSuggestion`).
+@derive(Eq)
+pub struct CompletionSuggestion {
+    /// Text to insert before `suffix` (e.g. `"category"` or `"key:\"Left Button\""`).
+    pub suggestion: str
+    /// Label rendered in the dropdown row (e.g. `"category"` or `"\"Left Button\""`).
+    pub display: str
+    /// Trailing separator inserted after `suggestion` (`":"` or `" "`).
+    pub suffix: str
+    /// Inclusive replacement start byte offset in the query string.
+    pub rep_start: u32
+    /// Exclusive replacement end byte offset in the query string.
+    pub rep_end: u32
+}
+
+/// Replaces `into[s.rep_start..s.rep_end]` with `s.suggestion + s.suffix` and returns
+/// `(new_query, new_cursor_byte)`, clamped safely to UTF-8 boundaries and `MAX_QUERY_BYTES`.
+pub fn apply_suggestion(into: str, s: CompletionSuggestion) -> (str, u32) {
+    let raw: [u8] = into
+    let n: u64 = raw.len()
+    let rs: u64 = floor_utf8_boundary(raw, s.rep_start.to_u64())
+    let re_raw: u64 = if s.rep_end.to_u64() < rs { rs } else { s.rep_end.to_u64() }
+    let re: u64 = floor_utf8_boundary(raw, re_raw)
+    let ins_len: u64 = s.suggestion.len() + s.suffix.len()
+    let tail_len: u64 = n - re
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rs + ins_len + tail_len)
+    if rs > 0u64 {
+        out.push_bytes(raw[0u64..rs])
+    }
+    out.push_str(s.suggestion)
+    out.push_str(s.suffix)
+    let cursor_raw: u64 = out.len()
+    if re < n {
+        out.push_bytes(raw[re..n])
+    }
+    let max_b: u64 = MAX_QUERY_BYTES.to_u64()
+    let view_b: [u8] = out.view_of()
+    let final_len: u64 = if view_b.len() > max_b { floor_utf8_boundary(view_b, max_b) } else { view_b.len() }
+    let final_cur: u64 = floor_utf8_boundary(view_b[0u64..final_len], cursor_raw)
+    let txt: str = try {
+        std.text.from_utf8_slice(view_b[0u64..final_len])?
+    } catch {
+        std.Malformed { .. } => into.clone(),
+    }
+    (txt, final_cur.to_u32())
+}
+
+/// Retained autocomplete dropdown state (matches upstream `AutoComplete`).
+pub struct AutoCompleteState {
+    /// Current sorted, deduplicated suggestions.
+    pub suggestions: Vec<CompletionSuggestion>
+    /// Index of the first visible suggestion row.
+    pub display_offset: u32
+    /// Selected row index relative to `display_offset` (`-1` when none selected).
+    pub selected_index: i32
+    /// Maximum visible suggestion rows (`7` by default).
+    pub max_suggestions: u32
+    /// Last observed pointer X for hover-only-on-move behavior.
+    pub last_mouse_x: f32
+    /// Last observed pointer Y for hover-only-on-move behavior.
+    pub last_mouse_y: f32
+    /// `true` once a pointer coordinate has been observed.
+    pub has_last_mouse: bool
+}
+
+/// Constructs an empty `AutoCompleteState` with `DEFAULT_MAX_SUGGESTIONS` (`7`).
+pub fn autocomplete_new() -> AutoCompleteState {
+    AutoCompleteState {
+        suggestions: Vec.new<CompletionSuggestion>()
+        display_offset: 0u32
+        selected_index: -1i32
+        max_suggestions: DEFAULT_MAX_SUGGESTIONS
+        last_mouse_x: 0.0f32
+        last_mouse_y: 0.0f32
+        has_last_mouse: false
+    }
+}
+
+/// Clears all suggestions and resets scroll/selection indices (zero-alloc).
+@budget(max_heap_allocs: 0)
+pub fn ac_clear(mut ac: AutoCompleteState) {
+    ac.suggestions.clear()
+    ac.display_offset = 0u32
+    ac.selected_index = -1i32
+}
+
+/// Returns the number of currently visible rows (`min(max_suggestions, suggestions.len())`).
+@budget(max_heap_allocs: 0)
+pub fn ac_shown_count(ac: AutoCompleteState) -> u32 {
+    let total: u64 = ac.suggestions.len()
+    let max_s: u64 = ac.max_suggestions.to_u64()
+    if total < max_s { total.to_u32() } else { ac.max_suggestions }
+}
+
+/// Returns the global index of the currently selected suggestion, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn ac_selected_global(ac: AutoCompleteState) -> Option<u64> {
+    if ac.selected_index < 0i32 {
+        return .None
+    }
+    let idx: u64 = ac.display_offset.to_u64() + ac.selected_index.to_u64()
+    if idx < ac.suggestions.len() { .Some(idx) } else { .None }
+}
+
+/// Moves the autocomplete selection by `delta` rows, keeping it centered like upstream `AutoComplete.offsetDisplay`.
+@budget(max_heap_allocs: 0)
+pub fn ac_move_selection(mut ac: AutoCompleteState, delta: i32) {
+    let shown: u32 = ac_shown_count(ac)
+    if shown == 0u32 {
+        ac.display_offset = 0u32
+        ac.selected_index = -1i32
+        return
+    }
+    let total_i: i32 = ac.suggestions.len().to_i32()
+    let max_i: i32 = ac.max_suggestions.to_i32()
+    let shown_i: i32 = shown.to_i32()
+    let raw_off: i32 = ac.selected_index + delta
+    let off: i32 = if raw_off < 0i32 {
+        0i32
+    } else if raw_off >= shown_i {
+        shown_i - 1i32
+    } else {
+        raw_off
+    }
+    let half: i32 = max_i / 2i32
+    let cur_disp: i32 = ac.display_offset.to_i32()
+    let cur_item: i32 = cur_disp + off
+    let next_disp: i32 = if cur_item < cur_disp + half {
+        let d: i32 = cur_item - half
+        if d < 0i32 { 0i32 } else { d }
+    } else if cur_item > cur_disp + half {
+        let max_disp: i32 = if total_i > max_i { total_i - max_i } else { 0i32 }
+        let want: i32 = cur_item - half
+        if want < 0i32 {
+            0i32
+        } else if want > max_disp {
+            max_disp
+        } else {
+            want
+        }
+    } else {
+        cur_disp
+    }
+    ac.display_offset = next_disp.to_u32()
+    ac.selected_index = cur_item - next_disp
+}
+
+/// Scrolls the autocomplete selection up by `amount` rows.
+@budget(max_heap_allocs: 0)
+pub fn ac_scroll_up(mut ac: AutoCompleteState, amount: u32) {
+    let a: i32 = if amount > 1024u32 { 1024i32 } else { amount.to_i32() }
+    ac_move_selection(mut ac, 0i32 - a)
+}
+
+/// Scrolls the autocomplete selection down by `amount` rows.
+@budget(max_heap_allocs: 0)
+pub fn ac_scroll_down(mut ac: AutoCompleteState, amount: u32) {
+    let a: i32 = if amount > 1024u32 { 1024i32 } else { amount.to_i32() }
+    ac_move_selection(mut ac, a)
+}
+
+/// Applies a vertical mouse-wheel delta (`> 0` scrolls up, `< 0` scrolls down) to `display_offset`.
+@budget(max_heap_allocs: 0)
+pub fn ac_scroll_wheel(mut ac: AutoCompleteState, delta_y: f32) {
+    if !std.f32.is_finite(delta_y) || delta_y == 0.0f32 {
+        return
+    }
+    let total: u64 = ac.suggestions.len()
+    let max_s: u64 = ac.max_suggestions.to_u64()
+    let max_off: i32 = if total > max_s { (total - max_s).to_i32() } else { 0i32 }
+    let step: i32 = if delta_y > 0.0f32 {
+        let c: f32 = std.f32.ceil(delta_y)
+        if c > 1024.0f32 { 1024i32 } else { c.to_i32() }
+    } else {
+        let f: f32 = std.f32.floor(delta_y)
+        if f < -1024.0f32 { -1024i32 } else { f.to_i32() }
+    }
+    let next: i32 = ac.display_offset.to_i32() - step
+    ac.display_offset = if next < 0i32 {
+        0u32
+    } else if next > max_off {
+        max_off.to_u32()
+    } else {
+        next.to_u32()
+    }
+    ac.has_last_mouse = false
+}
+
+/// Updates `selected_index` from pointer coordinates only when the pointer actually moved
+/// (so keyboard `Up`/`Down` navigation is never overwritten by a stationary cursor).
+@budget(max_heap_allocs: 0)
+pub fn ac_update_hover(
+    mut ac: AutoCompleteState,
+    mx: f32,
+    my: f32,
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    row_h: f32,
+) {
+    if !std.f32.is_finite(mx) || !std.f32.is_finite(my) || row_h <= 0.0f32 {
+        return
+    }
+    if !ac.has_last_mouse {
+        ac.last_mouse_x = mx
+        ac.last_mouse_y = my
+        ac.has_last_mouse = true
+        return
+    }
+    if ac.last_mouse_x == mx && ac.last_mouse_y == my {
+        return
+    }
+    ac.last_mouse_x = mx
+    ac.last_mouse_y = my
+    let shown: u32 = ac_shown_count(ac)
+    let total_h: f32 = shown.to_f32() * row_h
+    if mx >= box_x && mx <= box_x + box_w && my >= box_y && my < box_y + total_h {
+        let row: i32 = std.f32.floor((my - box_y) / row_h).to_i32()
+        if row >= 0i32 && row < shown.to_i32() {
+            ac.selected_index = row
+            return
+        }
+    }
+    ac.selected_index = -1i32
+}
