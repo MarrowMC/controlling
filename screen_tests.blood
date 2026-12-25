@@ -408,11 +408,17 @@ test "simhost_screen_lifecycle_replace_keybinds_open_config_and_suspend" {
             assert sc_has_node(st, "controlling.row.key.ukus-armor-hud.toggle.bind", .Button)
         })
 
-        // Close and test OPEN_CONFIG pushed over a parent mod screen (e.g. Mod Menu = 10).
+        // Close (deferred past the click frame to prevent parent-screen click-through)
+        // and test OPEN_CONFIG pushed over a parent mod screen (e.g. Mod Menu = 10).
         marrow.sim_advance_frame(s)
         sc_set_viewport(s, 640i32, 360i32)
         marrow.sim_click(s, UI_ID_DONE)
         on_hud_2d()
+        assert marrow.Ui.gui_screen_id() == SCREEN_ID.to_u32()
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        on_hud_2d()
+        assert marrow.Ui.gui_screen_id() != SCREEN_ID.to_u32()
 
         marrow.sim_set_gui_screen(s, true, 10u32)
         marrow.sim_set_screen_event(s, .Some(marrow.ScreenLifecycleEvent {

@@ -55,13 +55,15 @@ A full recursive scan of both pinned upstream trees found:
 - No upstream build scripts, Gradle wrapper binaries, git hooks, or Java sources
   were executed or copied into this repository. All `.blood` source files are
   clean-room implementations.
+- **Imported icon (`assets/controlling/icon.png`):** Resized to a 64x64 RGBA PNG
+  from upstream `Controlling/common/src/main/resources/icon.png` (MIT,
+  `Copyright (c) 2021 Jared`, blob SHA
+  `e075d8c21d35a2d442f50d0fd9cc0f1538237abf`, 400x400 grayscale, 12,416 bytes;
+  visually inspected monochrome key silhouette, not Mojang-derived) for Mod Menu
+  and `MCAT` display.
 
 ## Exclusions
 
-- `Controlling/common/src/main/resources/icon.png` (blob SHA
-  `e075d8c21d35a2d442f50d0fd9cc0f1538237abf`, 12,416 bytes): visually inspected
-  (monochrome vector-style key silhouette, not Mojang-derived); omitted from
-  `assets/` because Marrow does not load `icon.png` at runtime.
 - `Searchables/common/src/main/resources/icon.png` (blob SHA
   `12ea5a9caa0de4f55a95bf4dd58e14b37a4b73ad`): omitted (unused at runtime).
 - `Searchables` `modmenu.descriptionTranslation.searchables` entries: omitted

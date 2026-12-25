@@ -2,6 +2,27 @@
 
 All notable changes to this unofficial Marrow port of Controlling are recorded here.
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- **Mod Menu Icon and Metadata**: Controlling now displays its 64x64 key icon, full description, author credits, and upstream, Modrinth, and CurseForge links in Mod Menu, with the Configure button opening the Key Binds screen and returning cleanly on Done or Escape. ([#2](https://github.com/MarrowMC/controlling/pull/2))
+- **Command Tab-Completion**: Added declarative client command registration for `/controlling` and its `open`, `keys`, `reload`, `status`, and `help` subcommands. ([#2](https://github.com/MarrowMC/controlling/pull/2))
+
+### Mod Menu & Commands
+
+#### Improvements
+
+- Added `assets/controlling/icon.png` (64x64 RGBA PNG resized from upstream Controlling's MIT-licensed `icon.png`) and set `icon`, `contributors`, `links`, and an updated `description` in `marrow.blood`, bumping `sdk` to `^0.3.8`. ([#2](https://github.com/MarrowMC/controlling/pull/2))
+- Declared the client-side `controlling` command tree in `marrow.blood` (`commands:`) for `open`, `keys`, `reload`, `status`, and `help`. ([#2](https://github.com/MarrowMC/controlling/pull/2))
+- Refined `SCREEN_EVENT_OPEN_CONFIG` handling in `lib.blood` to match `Core.command_text()` as well as `target_mod_hash` and set `SCREEN_FLAG_PAUSE` only when `SCREEN_EV_IN_WORLD` is active. ([#2](https://github.com/MarrowMC/controlling/pull/2))
+
+#### Bug fixes
+
+- Deferred `Ui.close_local_screen()` after clicking `Done` to the start of the next frame or client tick so the same click cannot pass through into an overlapping `Done` button on a parent screen such as Mod Menu. ([#2](https://github.com/MarrowMC/controlling/pull/2))
+
+**Full Changelog**: https://github.com/MarrowMC/controlling/compare/v0.0.1...v0.0.2
+
 ## 2026-12-25 v0.0.1
 
 ### Highlights

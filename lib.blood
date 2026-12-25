@@ -33,6 +33,8 @@ pub struct LiveState {
     pub screen_open: bool
     /// Countdown ticks to open `SCREEN_ID` once an earlier screen closes (never persisted).
     pub pending_open_ticks: u8
+    /// `true` when `Done` was clicked during `on_hud_2d` and `close_local_screen` runs before the next frame/tick.
+    pub pending_close: bool
     /// Cached localized UI strings.
     pub labels: Labels
     /// Controlling catalog, search, filter, sort, conflict, and capture state.
@@ -44,6 +46,7 @@ pub fn live_state_new() -> LiveState {
     LiveState {
         screen_open: false
         pending_open_ticks: 0u8
+        pending_close: false
         labels: labels_default()
         ctrl: controller_new()
     }
@@ -121,6 +124,7 @@ priv fn begin_open_session(mut st: LiveState, menu_bg: bool) needs { marrow.Inpu
     st.labels = labels_load()
     st.screen_open = true
     st.pending_open_ticks = 0u8
+    st.pending_close = false
     st.ctrl.menu_bg_active = menu_bg
     let _: bool = sync_host_catalog(mut st.ctrl)
     ctrl_on_open(mut st.ctrl)
@@ -147,6 +151,7 @@ priv fn close_screen(mut st: LiveState, call_close: bool) needs { marrow.Core, m
     let _: u32 = drain_host_mutations(mut st.ctrl)
     st.screen_open = false
     st.pending_open_ticks = 0u8
+    st.pending_close = false
     marrow.Ui.set_focus(0u64)
     if call_close && marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == SCREEN_ID.to_u32() {
         let _: bool = marrow.Ui.close_local_screen()
@@ -235,7 +240,12 @@ pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Input, marro
     }
 
     if ev.kind == marrow.SCREEN_EVENT_OPEN_CONFIG {
-        if ev.target_mod_hash != std.hash.xxh64(MOD_ID, 0u64) {
+        let target: str = marrow.Core.command_text()
+        let self_hash: u64 = std.hash.xxh64(MOD_ID, 0u64)
+        let is_self: bool = (target.is_empty() && ev.target_mod_hash == 0u64)
+            || target == MOD_ID
+            || ev.target_mod_hash == self_hash
+        if !is_self {
             return
         }
         let .Some(lease) = claim_live_state() else {
@@ -243,7 +253,12 @@ pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Input, marro
         }
         defer marrow.state_release<std.Box<LiveState>>(move lease)
         let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
-        let flags: u32 = marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG
+        let pause_bit: u32 = if (ev.flags & marrow.SCREEN_EV_IN_WORLD) != 0u32 {
+            marrow.SCREEN_FLAG_PAUSE
+        } else {
+            0u32
+        }
+        let flags: u32 = marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG | pause_bit
         if marrow.Ui.open_local_screen_ex(SCREEN_ID, flags) {
             begin_open_session(mut sl[0u64], true)
         }
@@ -313,6 +328,10 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Inp
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
 
     if sl[0u64].screen_open {
+        if sl[0u64].pending_close {
+            close_screen(mut sl[0u64], true)
+            return
+        }
         if marrow.Ui.is_screen_suspended() {
             return
         }
@@ -519,6 +538,10 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.InputWri
     if !sl[0u64].screen_open || marrow.Ui.is_screen_suspended() {
         return
     }
+    if sl[0u64].pending_close {
+        close_screen(mut sl[0u64], true)
+        return
+    }
     if !is_our_screen_active(sl[0u64]) {
         close_screen(mut sl[0u64], false)
         return
@@ -535,6 +558,10 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.InputWri
         let _: u32 = drain_host_mutations(mut sl[0u64].ctrl)
     }
     if res.close_requested {
-        close_screen(mut sl[0u64], true)
+        // Defer popping the local screen stack past the current HOOK_HUD_2D frame so
+        // a higher-slot parent screen (such as Mod Menu) does not receive this same
+        // frame's mouse click on an overlapping Done button or draw over this frame.
+        sl[0u64].pending_close = true
+        marrow.Ui.set_focus(0u64)
     }
 }
