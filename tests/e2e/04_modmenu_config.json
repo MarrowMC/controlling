@@ -1,0 +1,622 @@
+{
+  "schema_version": 1,
+  "id": "04_modmenu_config",
+  "title": "Controlling Mod Menu Integration and Search Sanity (1280x720)",
+  "description": "Co-loads a fused Mod Menu and Controlling pack, verifies Controlling's icon, metadata, and Configure button from the Pause Menu, runs a quick category:Movement search sanity check, and confirms both Done and two-step Escape return cleanly to Mod Menu.",
+  "mods": [
+    "modmenu",
+    "controlling"
+  ],
+  "mc_versions": [
+    "26.4.1"
+  ],
+  "strict_input": true,
+  "strict_logs": true,
+  "allow_log_patterns": [
+    "Failed to fetch user properties",
+    "Failed to fetch Realms feature flags",
+    "Couldn't connect to realms",
+    "loader_get_json: Failed to open JSON file",
+    "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=ErrorResponse[path=/player/attributes",
+    "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=null]",
+    "Command failed (result=0): /gamerule ",
+    "Command failed (result=0): /time set 6000",
+    "Command failed (result=0): /difficulty peaceful",
+    "Command failed (result=0): fill -8 63 -8 8 63 8 minecraft:smooth_stone",
+    "Command failed (result=0): fill -8 64 -8 8 70 8 minecraft:air",
+    "Command failed (result=0): /gamemode survival @p"
+  ],
+  "seed": "0x6D6172726F77",
+  "seed_u64": 120265299357559,
+  "viewport": [
+    1280,
+    720
+  ],
+  "gui_scale": 2,
+  "env": {
+    "ALSOFT_DRIVERS": "null"
+  },
+  "options": {
+    "version": 5141,
+    "tutorialStep": "none",
+    "narrator": 0,
+    "onboardAccessibility": false,
+    "soundCategory_master": 0,
+    "guiScale": 2,
+    "overrideWidth": 1280,
+    "overrideHeight": 720,
+    "renderClouds": "false",
+    "graphicsMode": 1,
+    "bobView": false,
+    "fov": 70,
+    "gamma": 0.5,
+    "pauseOnLostFocus": false
+  },
+  "world": {
+    "name": "controlling_mm",
+    "preset": "superflat",
+    "mode": "creative",
+    "cheats": true,
+    "time": 6000,
+    "weather": "clear"
+  },
+  "preamble": [
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule send_command_feedback false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule command_block_output false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule show_advancement_messages false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule advance_time false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule advance_weather false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/gamerule spawn_mobs false"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/time set 6000"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/difficulty peaceful"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -8,
+          63,
+          -8
+        ],
+        "max": [
+          8,
+          63,
+          8
+        ],
+        "id": "minecraft:smooth_stone"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -8,
+          64,
+          -8
+        ],
+        "max": [
+          8,
+          70,
+          8
+        ],
+        "id": "minecraft:air"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          0.5
+        ],
+        "yaw": 0,
+        "pitch": 15,
+        "dim": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    }
+  ],
+  "steps": [
+    {
+      "type": "wait_state",
+      "field": "client.ready",
+      "value": true,
+      "timeout_ms": 25000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "modmenu_pause"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "net.minecraft.client.gui.screens.PauseScreen",
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "click",
+        "x": 368,
+        "y": 156,
+        "button": 0,
+        "action": "tap",
+        "space": "gui"
+      },
+      "phase": "modmenu_pause"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 25
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 8
+      }
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:modmenu/modmenu.row.controlling",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:modmenu/modmenu.row.controlling",
+      "button": "left",
+      "phase": "modmenu_select"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 25
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:modmenu/modmenu.mods.configure",
+      "nonzero_bounds": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 4,
+        "y": 4,
+        "space": "gui"
+      },
+      "phase": "modmenu_select"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "04_modmenu_controlling_720p.png",
+      "phase": "modmenu_select"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "04_modmenu_controlling_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:modmenu/modmenu.mods.configure",
+      "button": "left",
+      "phase": "open_config"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 25
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 10
+      }
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:controlling/controlling.panel",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:controlling/controlling.row.key.jump.val",
+      "label": "Space"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.text_input_active",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 4,
+        "y": 4,
+        "space": "gui"
+      },
+      "phase": "open_config"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "type_text",
+        "text": "category:Movement"
+      },
+      "phase": "open_config"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 25
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:controlling/controlling.row.key.jump.bind",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "tree_absent",
+      "id": "mod:controlling/controlling.row.key.attack.bind"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "open_config"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 25
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "04_modmenu_open_config_720p.png",
+      "phase": "open_config"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "04_modmenu_open_config_720p.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:controlling/controlling.btn.done",
+      "button": "left",
+      "phase": "return_done"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 25
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 10
+      }
+    },
+    {
+      "type": "state_eq",
+      "field": "client.marrow_screen_open",
+      "value": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:modmenu/modmenu.mods.configure",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:modmenu/modmenu.mods.configure",
+      "button": "left",
+      "phase": "return_esc"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 25
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 10
+      }
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:controlling/controlling.panel",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "wait_state",
+      "field": "client.text_input_active",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "return_esc"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 25
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:controlling/controlling.panel",
+      "nonzero_bounds": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "return_esc"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 5000,
+      "poll_ms": 25
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 10
+      }
+    },
+    {
+      "type": "state_eq",
+      "field": "client.marrow_screen_open",
+      "value": true
+    },
+    {
+      "type": "tree_has",
+      "id": "mod:modmenu/modmenu.mods.done",
+      "nonzero_bounds": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:modmenu/modmenu.mods.done",
+      "button": "left",
+      "phase": "close_mm"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.marrow_screen_open",
+      "value": false,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "net.minecraft.client.gui.screens.PauseScreen",
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "close_mm"
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    }
+  ],
+  "assertions": [
+    {
+      "type": "state_eq",
+      "field": "trap_count",
+      "value": 0
+    },
+    {
+      "type": "state_eq",
+      "field": "quarantined_count",
+      "value": 0
+    }
+  ]
+}

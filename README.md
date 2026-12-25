@@ -13,7 +13,7 @@ BlameJared, upstream contributors, or Mojang Studios.
 ## Requirements
 
 - **Minecraft:** Java Edition `26.4.1` (standalone vanilla, no other mod loader)
-- **Marrow:** `v0.3.8+` (post-`v0.3.7` `main` `a7483680+`, `SDK_SCHEMA_HASH = 0x6406B20C1156427D`, requires `#496` and `#608`)
+- **Marrow:** `v0.3.8+` (`sdk: "^0.3.8"`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`)
 - **Side:** Client-only (`caps: [.Input, .InputWrite, .Hud, .Assets]`)
 
 ## Features

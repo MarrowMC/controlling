@@ -3,16 +3,26 @@
 Mod {
     id: "controlling"
     name: "Controlling (Unofficial Marrow Port)"
-    version: "0.0.1"
+    version: "0.0.2"
     side: .Client
-    sdk: "^0.3.7"
+    sdk: "^0.3.8"
     mc: ["26.4.1"]
     license: "MIT"
-    authors: ["MarrowMC", "Jaredlll08 (upstream)"]
+    description: "Search, filter, sort, inspect conflicts, view free keys, and rebind vanilla and Marrow mod keybinds in the Key Binds menu. Unofficial Marrow port of jaredlll08/Controlling (v26.4)."
+    icon: "assets/controlling/icon.png"
     repo: "https://github.com/MarrowMC/controlling"
     homepage: "https://github.com/MarrowMC/controlling"
     issues: "https://github.com/MarrowMC/controlling/issues"
-    description: "Search, filter, sort, inspect conflicts, view free keys, and rebind vanilla and Marrow mod keybinds in the Key Binds menu."
+    authors: ["MarrowMC", "Jaredlll08 (upstream)"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/controlling" },
+        Credit { name: "Jaredlll08 (upstream)", role: "Author", homepage: "https://github.com/jaredlll08/Controlling" }
+    ]
+    links: [
+        Link { key: "Upstream", url: "https://github.com/jaredlll08/Controlling" },
+        Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/controlling" },
+        Link { key: "modmenu.curseforge", url: "https://www.curseforge.com/minecraft/mc-mods/controlling" }
+    ]
     namespaces: ["controlling"]
     has_config_screen: true
     caps: [.Input, .InputWrite, .Hud, .Assets]
@@ -25,6 +35,20 @@ Mod {
         .ConfigReload,
         .ClientCommand,
         .ScreenLifecycle
+    ]
+    commands: [
+        Command {
+            name: "controlling"
+            side: .Client
+            executable: true
+            children: [
+                "open",
+                "keys",
+                "reload",
+                "status",
+                "help"
+            ]
+        }
     ]
     deps: []
 }

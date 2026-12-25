@@ -29,7 +29,7 @@ This is an **unofficial Marrow port** targeting standalone vanilla Minecraft
 | 9. Commands | 0 (+1 port) | 1 | 0 | 0 | Client-only `/controlling [open\|keys\|reload\|status\|help]` with local `CLIENT_MSG_SYSTEM` feedback |
 | 10. Config | 0 | 0 | 0 | 0 | Upstream has zero config files; keybinds persist in vanilla `options.txt` via `InputWrite.keybind_save` (`Options.save()`) and mod chords in `config/marrow-keybind-mods.txt` |
 | 11. Networking | 0 | 0 | 0 | 0 | Pure client-side |
-| 12. Visuals & rendering | 2 icons (omitted) | 1 | 0 | 0 | Zero Mojang-derived art; all UI uses `kit_vanilla` 9-slice bevels (see `THIRD_PARTY_NOTICES.md`) |
+| 12. Visuals & rendering | 2 icons (1 included) | 1 | 0 | 0 | Upstream MIT key icon (64x64 RGBA) + `kit_vanilla` 9-slice UI; zero Mojang-derived art |
 | 13. Audio | 0 | 1 | 0 | 0 | Plays vanilla `minecraft:ui.button.click` (`SOUND_SOURCE_UI`, volume `0.25`) on button and suggestion clicks; no custom sound files |
 | 14. Localization | 25 + 27 (`options.search`) | 2 | 0 | 0 | 28 merged `assets/controlling/lang/*.json` files (287 entries) in `MLOC2` + active-locale vanilla `Language.getInstance()` fallback (`#404`) |
 | 15. Cross-mod interop / API | 2 | 2 | 0 | 0 | Marrow `TBL_KEYBIND` bindings (verified live with `ukusarmorhud`), `KEYMOD_*` chords, `KEYCTX_*` contexts, and Mod Menu `OPEN_CONFIG` |
@@ -67,7 +67,7 @@ This is an **unofficial Marrow port** targeting standalone vanilla Minecraft
 
 | ID | Asset | Upstream source | Port disposition | Status |
 |---|---|---|---|---|
-| VIS-01 | `icon.png` (Controlling, Searchables) | `common/src/main/resources/icon.png` | Audited (non-Mojang silhouette), omitted (unused at runtime); all UI drawn with `kit_vanilla` | `done` |
+| VIS-01 | `icon.png` (Controlling, Searchables) | `common/src/main/resources/icon.png` | Controlling MIT icon included as 64x64 RGBA `assets/controlling/icon.png` (`icon:` in `marrow.blood`); Searchables icon omitted; all UI drawn with `kit_vanilla` | `done` |
 
 ## 13. Audio
 
