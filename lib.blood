@@ -5,40 +5,25 @@ namespace controlling
 // Client-only mod entrypoint. Live state is boxed behind `std.Box<LiveState>`
 // inside `marrow.StateLease` so hook stack frames stay small on the 1 MiB
 // Windows JVM render thread.
-//
-// Note on live host wiring (Marrow SDK 0.3.6):
-// The full zero-allocation Searchables query/autocomplete engine (`search.blood`),
-// keybind catalog, CSR conflict matrix, `DisplayMode`, `SortOrder`, `FreeKeysList`,
-// and key-capture state machine (`model.blood`), localization (`i18n.blood` + 28
-// locale files), native `kit_vanilla` `Key Binds` screen (`screen.blood`), and
-// `/controlling` client command are complete.
-// Live `Options.keyMappings` enumeration/mutation, `InputConstants.Key.NAME_MAP`
-// enumeration, `Gui.setScreen` interception of vanilla `KeyBindsScreen` (with
-// parent-screen return and `TitleScreen` support), raw SDL3 scancode/mouse-button
-// capture, and `Ui.text_edit` cursor/history/span flags remain unwired until
-// Marrow core lands `GAP-CTRL-01..GAP-CTRL-06` (see `PARITY.md`). No fake
-// hardcoded keybind list or direct `options.txt` file edit is used.
 
-/// Maximum client ticks to wait for `ChatScreen` to close after `/controlling`.
+/// Maximum client ticks to wait for a closing screen after `/controlling`.
 pub const PENDING_OPEN_TIMEOUT_TICKS: u8 = 20u8
 
-/// GLFW key code for `Page Up` (not yet exported as a constant on `marrow`).
-pub const KEY_PAGE_UP: u32 = 266u32
-/// GLFW key code for `Page Down` (not yet exported as a constant on `marrow`).
-pub const KEY_PAGE_DOWN: u32 = 267u32
+/// Mod identifier matching `marrow.blood`.
+pub const MOD_ID: str = "controlling"
 
 /// Parsed `/controlling` client subcommand.
 @derive(Copy, Eq)
 pub enum ClientCmd {
     /// Not a `/controlling` command; pass through to vanilla/server.
     Ignore
-    /// Open the Controlling `Key Binds` screen (`/controlling` or `/controlling open`).
+    /// Open the Controlling `Key Binds` screen (`/controlling`, `open`, or `keys`).
     Open
-    /// Reload cached localization labels (`/controlling reload`).
+    /// Reload cached localization labels and force a keybind catalog resync (`/controlling reload`).
     Reload
-    /// Log current screen and host-sync status (`/controlling status`).
+    /// Display current host-sync and catalog counts (`/controlling status`).
     Status
-    /// Log brief command usage (`/controlling help`).
+    /// Display brief command usage (`/controlling help`).
     Help
 }
 
@@ -46,7 +31,7 @@ pub enum ClientCmd {
 pub struct LiveState {
     /// `true` while this mod owns the open `SCREEN_ID` local screen (never persisted).
     pub screen_open: bool
-    /// Countdown ticks to open `SCREEN_ID` once `ChatScreen` closes (never persisted).
+    /// Countdown ticks to open `SCREEN_ID` once an earlier screen closes (never persisted).
     pub pending_open_ticks: u8
     /// Cached localized UI strings.
     pub labels: Labels
@@ -99,12 +84,12 @@ pub fn parse_client_command(text: str) -> ClientCmd {
     while hi > lo && (raw[hi - 1u64] == ' ' || raw[hi - 1u64] == '\t' || raw[hi - 1u64] == '\r' || raw[hi - 1u64] == '\n') {
         hi -= 1u64
     }
-    let prefix: [u8] = "controlling"
+    let prefix: [u8] = MOD_ID
     let plen: u64 = prefix.len()
     if hi - lo < plen {
         return .Ignore
     }
-    if !cmd_eq_ci(raw, lo, lo + plen, "controlling") {
+    if !cmd_eq_ci(raw, lo, lo + plen, MOD_ID) {
         return .Ignore
     }
     let after: u64 = lo + plen
@@ -132,7 +117,16 @@ priv fn is_our_screen_active(st: LiveState) -> bool needs { marrow.Ui } {
     st.screen_open && marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == SCREEN_ID.to_u32()
 }
 
-priv fn try_open_screen(mut st: LiveState) -> bool needs { marrow.Ui, marrow.Assets } {
+priv fn begin_open_session(mut st: LiveState, menu_bg: bool) needs { marrow.Input, marrow.Assets } {
+    st.labels = labels_load()
+    st.screen_open = true
+    st.pending_open_ticks = 0u8
+    st.ctrl.menu_bg_active = menu_bg
+    let _: bool = sync_host_catalog(mut st.ctrl)
+    ctrl_on_open(mut st.ctrl)
+}
+
+priv fn try_open_screen(mut st: LiveState) -> bool needs { marrow.Ui, marrow.Input, marrow.Assets } {
     if is_our_screen_active(st) {
         st.pending_open_ticks = 0u8
         return true
@@ -140,24 +134,32 @@ priv fn try_open_screen(mut st: LiveState) -> bool needs { marrow.Ui, marrow.Ass
     if marrow.Ui.gui_screen_open() {
         return false
     }
-    if !marrow.Ui.open_local_screen(SCREEN_ID) {
+    let flags: u32 = marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG
+    if !marrow.Ui.open_local_screen_ex(SCREEN_ID, flags) {
         return false
     }
-    st.labels = labels_load()
-    st.screen_open = true
-    st.pending_open_ticks = 0u8
-    ctrl_on_open(mut st.ctrl)
+    begin_open_session(mut st, true)
     true
 }
 
-priv fn close_screen(mut st: LiveState, call_close: bool) needs { marrow.Ui } {
+priv fn close_screen(mut st: LiveState, call_close: bool) needs { marrow.Core, marrow.Ui, marrow.InputWrite } {
     ctrl_on_close(mut st.ctrl)
+    let _: u32 = drain_host_mutations(mut st.ctrl)
     st.screen_open = false
     st.pending_open_ticks = 0u8
     marrow.Ui.set_focus(0u64)
     if call_close && marrow.Ui.gui_screen_open() && marrow.Ui.gui_screen_id() == SCREEN_ID.to_u32() {
         let _: bool = marrow.Ui.close_local_screen()
     }
+}
+
+priv fn render_live_screen(mut st: LiveState, mx: f32, my: f32, sd: f32) -> ScreenFrameResult needs { marrow.Ui } {
+    render_keybinds_screen(mut st.ctrl, st.labels, mx, my, sd)
+}
+
+priv fn tell_client(msg: str) needs { marrow.Core, marrow.Ui } {
+    marrow.Core.log(.Info, msg)
+    let _: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_SYSTEM)
 }
 
 /// Initializes Controlling state and caches localized labels.
@@ -170,16 +172,18 @@ pub fn on_init() needs { marrow.Core, marrow.Assets } {
     sl[0u64].screen_open = false
     sl[0u64].pending_open_ticks = 0u8
     sl[0u64].labels = labels_load()
-    marrow.Core.log(.Info, "Controlling initialized (host keybind SDK sync pending GAP-CTRL-01).")
+    marrow.Core.log(.Info, "Controlling initialized.")
 }
 
-/// Closes any open Controlling screen, clears session-only state, and drops the state box.
-pub fn on_shutdown() needs { marrow.Core, marrow.Ui } {
+/// Closes any open Controlling screen, flushes pending mutations, and drops the state box.
+pub fn on_shutdown() needs { marrow.Core, marrow.Ui, marrow.InputWrite } {
     match marrow.state_try_claim<std.Box<LiveState>>() {
         .Ready { lease } => {
             let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
             if sl[0u64].screen_open {
                 close_screen(mut sl[0u64], true)
+            } else {
+                let _: u32 = drain_host_mutations(mut sl[0u64].ctrl)
             }
             sl[0u64].pending_open_ticks = 0u8
             marrow.state_release<std.Box<LiveState>>(move lease)
@@ -190,7 +194,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Ui } {
     marrow.state_drop<std.Box<LiveState>>()
 }
 
-/// Reloads cached localized labels on live config/resource reload.
+/// Reloads cached localized labels and schedules a catalog resync on config/resource reload.
 pub fn on_config_reload() needs { marrow.Core, marrow.Assets } {
     let .Some(lease) = claim_live_state() else {
         return
@@ -198,10 +202,68 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Assets } {
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
     sl[0u64].labels = labels_load()
+    sl[0u64].ctrl.host_revision = 0u64
+}
+
+/// Intercepts vanilla `KeyBindsScreen` opens (both on `TitleScreen` and in-world from
+/// `PauseScreen`), handles Mod Menu `OPEN_CONFIG`, and cleans up on external `CLOSE`.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.InputWrite, marrow.Assets } {
+    let .Some(ev) = marrow.Ui.screen_event() else {
+        return
+    }
+    if ev.kind == marrow.SCREEN_EVENT_OPEN_PRE {
+        if ev.screen_kind != marrow.SCREEN_KIND_KEY_BINDS
+            || (ev.flags & marrow.SCREEN_EV_EXACT_CLASS) == 0u32
+        {
+            return
+        }
+        let .Some(lease) = claim_live_state() else {
+            return
+        }
+        defer marrow.state_release<std.Box<LiveState>>(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        let pause_bit: u32 = if (ev.flags & marrow.SCREEN_EV_PAUSES) != 0u32 {
+            marrow.SCREEN_REPLACE_PAUSE
+        } else {
+            0u32
+        }
+        let flags: u32 = marrow.SCREEN_REPLACE_RETURN_TO_PARENT | marrow.SCREEN_REPLACE_MENU_BG | pause_bit
+        if marrow.Ui.replace_opening_screen(SCREEN_ID, flags) {
+            begin_open_session(mut sl[0u64], true)
+        }
+        return
+    }
+
+    if ev.kind == marrow.SCREEN_EVENT_OPEN_CONFIG {
+        if ev.target_mod_hash != std.hash.xxh64(MOD_ID, 0u64) {
+            return
+        }
+        let .Some(lease) = claim_live_state() else {
+            return
+        }
+        defer marrow.state_release<std.Box<LiveState>>(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        let flags: u32 = marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG
+        if marrow.Ui.open_local_screen_ex(SCREEN_ID, flags) {
+            begin_open_session(mut sl[0u64], true)
+        }
+        return
+    }
+
+    if ev.kind == marrow.SCREEN_EVENT_CLOSE {
+        let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
+            return
+        }
+        defer marrow.state_release<std.Box<LiveState>>(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        if sl[0u64].screen_open && !marrow.Ui.is_screen_suspended() && !is_our_screen_active(sl[0u64]) {
+            close_screen(mut sl[0u64], false)
+        }
+    }
 }
 
 /// Handles the client-only `/controlling [open|keys|reload|status|help]` command.
-pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Assets } {
+pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets } {
     let ev: marrow.CommandEvent = marrow.current_command_event()
     let cmd: ClientCmd = parse_client_command(ev.text)
     if cmd == .Ignore {
@@ -219,28 +281,31 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.Assets } {
         .Ignore => {},
         .Open => {
             if !try_open_screen(mut sl[0u64]) {
-                // ChatScreen is typically still open while the command fires; retry once it closes.
                 sl[0u64].pending_open_ticks = PENDING_OPEN_TIMEOUT_TICKS
             }
         },
         .Reload => {
             sl[0u64].labels = labels_load()
-            marrow.Core.log(.Info, "Controlling reloaded localized labels.")
+            sl[0u64].ctrl.host_revision = 0u64
+            let _: bool = sync_host_catalog(mut sl[0u64].ctrl)
+            tell_client("[Controlling] Reloaded labels and keybind catalog (${sl[0u64].ctrl.entries.len()} bindings).")
         },
         .Status => {
+            let _: bool = sync_host_catalog(mut sl[0u64].ctrl)
             let synced: bool = sl[0u64].ctrl.host_synced
             let n_bind: u64 = sl[0u64].ctrl.entries.len()
             let n_known: u64 = sl[0u64].ctrl.known_keys.len()
-            marrow.Core.log(.Info, "Controlling status: host_synced=${synced} bindings=${n_bind} known_keys=${n_known}")
+            let rev: u64 = sl[0u64].ctrl.host_revision
+            tell_client("[Controlling] synced=${synced} rev=${rev} bindings=${n_bind} known_keys=${n_known}")
         },
         .Help => {
-            marrow.Core.log(.Info, "Usage: /controlling [open|reload|status|help]")
+            tell_client("[Controlling] Usage: /controlling [open|reload|status|help]")
         },
     }
 }
 
-/// Processes deferred `/controlling` opens and detects external screen closes.
-pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Assets } {
+/// Processes deferred `/controlling` opens, drains mutations, and keeps the open catalog synced.
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.InputWrite, marrow.Assets } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
         return
     }
@@ -248,8 +313,16 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Assets } {
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
 
     if sl[0u64].screen_open {
+        if marrow.Ui.is_screen_suspended() {
+            return
+        }
         if !is_our_screen_active(sl[0u64]) {
             close_screen(mut sl[0u64], false)
+            return
+        }
+        let _: u32 = drain_host_mutations(mut sl[0u64].ctrl)
+        if sync_host_catalog(mut sl[0u64].ctrl) {
+            sl[0u64].labels = labels_load()
         }
     } else if sl[0u64].pending_open_ticks > 0u8 {
         if !try_open_screen(mut sl[0u64]) {
@@ -258,32 +331,147 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Assets } {
     }
 }
 
-/// Handles `Ctrl+F` search focus, autocomplete `Up`/`Down`/`PageUp`/`PageDown`,
-/// `Escape` unbind during capture, and two-step `Escape` (blur search, then close).
-pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
+priv fn handle_raw_event(mut st: LiveState, ev: marrow.RawInputEvent, now_ms: u64) -> bool needs { marrow.Core, marrow.Ui, marrow.InputWrite } {
+    if ctrl_is_capturing(st.ctrl) {
+        if ev.kind == marrow.RAW_INPUT_KEY {
+            let scan: i32 = if ev.native_code == 0i32 && ev.code == marrow.KEY_ESCAPE.to_i32() {
+                SDL_KEY_ESCAPE
+            } else {
+                ev.native_code
+            }
+            if ev.action == marrow.RAW_INPUT_ACTION_PRESS {
+                let nb: str = st.labels.not_bound.clone()
+                let out: CaptureOutcome = ctrl_capture_key_press(mut st.ctrl, scan, now_ms, nb)
+                if out != .Ignored {
+                    marrow.Core.cancel_event()
+                }
+            } else if ev.action == marrow.RAW_INPUT_ACTION_RELEASE {
+                let nb: str = st.labels.not_bound.clone()
+                let out: CaptureOutcome = ctrl_capture_key_release(mut st.ctrl, scan, now_ms, nb)
+                if out != .Ignored {
+                    marrow.Core.cancel_event()
+                }
+            } else {
+                // Swallow key repeats while capturing so nothing leaks to global shortcuts.
+                marrow.Core.cancel_event()
+            }
+            return false
+        }
+        if ev.kind == marrow.RAW_INPUT_MOUSE_BTN {
+            if ev.action == marrow.RAW_INPUT_ACTION_PRESS {
+                let sdl_btn: i32 = if ev.native_code >= 1i32 && ev.native_code <= 32i32 {
+                    ev.native_code
+                } else {
+                    glfw_to_sdl_mouse_button(ev.code)
+                }
+                let nb: str = st.labels.not_bound.clone()
+                let out: CaptureOutcome = ctrl_capture_mouse_press(mut st.ctrl, sdl_btn, now_ms, nb)
+                if out != .Ignored {
+                    marrow.Core.cancel_event()
+                }
+            }
+            return false
+        }
+        if ev.kind == marrow.RAW_INPUT_CHAR {
+            marrow.Core.cancel_event()
+            return false
+        }
+        return false
+    }
+
+    if ev.kind != marrow.RAW_INPUT_KEY {
+        return false
+    }
+    let is_press: bool = ev.action == marrow.RAW_INPUT_ACTION_PRESS
+    let is_repeat: bool = ev.action == marrow.RAW_INPUT_ACTION_REPEAT
+    if !is_press && !is_repeat {
+        return false
+    }
+    let is_esc: bool = ev.code == marrow.KEY_ESCAPE.to_i32() || ev.native_code == SDL_KEY_ESCAPE
+
+    if !st.ctrl.search_focused
+        && is_press
+        && (ev.mods & marrow.MOD_CTRL) != 0u8
+        && ev.code == marrow.KEY_F.to_i32()
+    {
+        st.ctrl.focus_request = FOCUS_REQ_SEARCH
+        st.ctrl.search_focused = true
+        marrow.Core.cancel_event()
+        return false
+    }
+
+    if st.ctrl.search_focused {
+        if is_press && is_esc {
+            st.ctrl.search_focused = false
+            st.ctrl.focus_request = FOCUS_REQ_BLUR
+            marrow.Ui.set_focus(0u64)
+            marrow.Core.cancel_event()
+            return false
+        }
+        if ev.code == marrow.KEY_UP.to_i32() {
+            ac_scroll_up(mut st.ctrl.autocomplete, 1u32)
+        } else if ev.code == marrow.KEY_DOWN.to_i32() {
+            ac_scroll_down(mut st.ctrl.autocomplete, 1u32)
+        } else if ev.code == marrow.KEY_PAGE_UP.to_i32() {
+            let step: u32 = st.ctrl.autocomplete.max_suggestions
+            ac_scroll_up(mut st.ctrl.autocomplete, step)
+        } else if ev.code == marrow.KEY_PAGE_DOWN.to_i32() {
+            let step: u32 = st.ctrl.autocomplete.max_suggestions
+            ac_scroll_down(mut st.ctrl.autocomplete, step)
+        }
+        return false
+    }
+
+    if is_press && is_esc {
+        close_screen(mut st, true)
+        marrow.Core.cancel_event()
+        return true
+    }
+    false
+}
+
+/// Handles raw SDL3 key/mouse-button capture (including `Escape` to unbind and
+/// modifier chords), `Ctrl+F` search focus, autocomplete navigation, and two-step `Escape`.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.InputWrite, marrow.Ui } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
         return
     }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
 
-    if !is_our_screen_active(sl[0u64]) {
+    if marrow.Ui.is_screen_suspended() || !is_our_screen_active(sl[0u64]) {
         return
     }
 
+    let now_ms: u64 = marrow.Core.wall_time_ns() / 1_000_000u64
+    let raw_buf: [marrow.RawInputEvent; 64] = [marrow.raw_input_event_empty(); 64]
+    let rn: u32 = marrow.Input.raw_events(mut raw_buf)
+    if rn > 0u32 {
+        let lim: u64 = if rn.to_u64() < 64u64 { rn.to_u64() } else { 64u64 }
+        let i: u64 = 0u64
+        while i < lim {
+            let closed: bool = handle_raw_event(mut sl[0u64], raw_buf[i], now_ms)
+            if closed {
+                return
+            }
+            i += 1u64
+        }
+        let _: u32 = drain_host_mutations(mut sl[0u64].ctrl)
+        return
+    }
+
+    // Fallback for callers that inject bitmap key taps without a RawInputEvent (e.g. SimHost).
     let esc: bool = marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
     let mods: u8 = marrow.Input.mods_mask()
-    let now_ms: u64 = marrow.Core.wall_time_ns() / 1_000_000u64
-
     if ctrl_is_capturing(sl[0u64].ctrl) {
         if esc {
             let nb: str = sl[0u64].labels.not_bound.clone()
             let _: CaptureOutcome = ctrl_capture_key_press(mut sl[0u64].ctrl, SDL_KEY_ESCAPE, now_ms, nb)
+            let _: u32 = drain_host_mutations(mut sl[0u64].ctrl)
             marrow.Core.cancel_event()
         }
         return
     }
-
     if !sl[0u64].ctrl.search_focused
         && (mods & marrow.MOD_CTRL) != 0u8
         && marrow.Input.key_just_pressed(marrow.KEY_F)
@@ -293,7 +481,6 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
         marrow.Core.cancel_event()
         return
     }
-
     if sl[0u64].ctrl.search_focused {
         if esc {
             sl[0u64].ctrl.search_focused = false
@@ -304,44 +491,32 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
         }
         if marrow.Input.key_just_pressed(marrow.KEY_UP) {
             ac_scroll_up(mut sl[0u64].ctrl.autocomplete, 1u32)
-            return
-        }
-        if marrow.Input.key_just_pressed(marrow.KEY_DOWN) {
+        } else if marrow.Input.key_just_pressed(marrow.KEY_DOWN) {
             ac_scroll_down(mut sl[0u64].ctrl.autocomplete, 1u32)
-            return
-        }
-        if marrow.Input.key_just_pressed(KEY_PAGE_UP) {
+        } else if marrow.Input.key_just_pressed(marrow.KEY_PAGE_UP) {
             let step: u32 = sl[0u64].ctrl.autocomplete.max_suggestions
             ac_scroll_up(mut sl[0u64].ctrl.autocomplete, step)
-            return
-        }
-        if marrow.Input.key_just_pressed(KEY_PAGE_DOWN) {
+        } else if marrow.Input.key_just_pressed(marrow.KEY_PAGE_DOWN) {
             let step: u32 = sl[0u64].ctrl.autocomplete.max_suggestions
             ac_scroll_down(mut sl[0u64].ctrl.autocomplete, step)
-            return
         }
         return
     }
-
     if esc {
         close_screen(mut sl[0u64], true)
         marrow.Core.cancel_event()
     }
 }
 
-priv fn render_live_screen(mut st: LiveState, mx: f32, my: f32, sd: f32) -> ScreenFrameResult needs { marrow.Ui } {
-    render_keybinds_screen(mut st.ctrl, st.labels, mx, my, sd)
-}
-
-/// Renders the Controlling `Key Binds` screen exclusively while `SCREEN_ID` is open and owned by this mod.
-pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input } {
+/// Renders the Controlling `Key Binds` screen exclusively while `SCREEN_ID` is open and active.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.InputWrite, marrow.Assets } {
     let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
         return
     }
     defer marrow.state_release<std.Box<LiveState>>(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
 
-    if !sl[0u64].screen_open {
+    if !sl[0u64].screen_open || marrow.Ui.is_screen_suspended() {
         return
     }
     if !is_our_screen_active(sl[0u64]) {
@@ -349,9 +524,16 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input } {
         return
     }
 
+    if sync_host_catalog(mut sl[0u64].ctrl) {
+        sl[0u64].labels = labels_load()
+    }
+
     let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
     let sd: f32 = marrow.Input.scroll_delta()
     let res: ScreenFrameResult = render_live_screen(mut sl[0u64], mx, my, sd)
+    if res.mutated || !sl[0u64].ctrl.pending_mutations.is_empty() {
+        let _: u32 = drain_host_mutations(mut sl[0u64].ctrl)
+    }
     if res.close_requested {
         close_screen(mut sl[0u64], true)
     }

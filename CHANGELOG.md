@@ -1,20 +1,46 @@
 # Changelog
 
-All notable changes to this unofficial Marrow port of Controlling are recorded
-here.
+All notable changes to this unofficial Marrow port of Controlling are recorded here.
 
-## Unreleased
-
-Initial clean-room Blood port in progress; `v0.0.1` is held until Marrow core
-lands `GAP-CTRL-01..GAP-CTRL-07`, `GAP-TOP-07`, and `GAP-TOP-09` (see
-`PARITY.md`).
+## 2026-12-25 v0.0.1
 
 ### Highlights
 
-- Implemented the zero-allocation Searchables query, formatter, and autocomplete
-  engine (`search.blood`) and Controlling keybind model, CSR conflict matrix,
-  filters, 5-mode sort, free-keys list, and capture state machine
-  (`model.blood`).
-- Added the native `kit_vanilla` `Key Binds` screen (`screen.blood`),
-  `/controlling` client command (`lib.blood`), and 28 merged locale files
-  (`assets/controlling/lang/*.json`, 287 entries).
+- **Seamless Key Binds Replacement**: Open `Options... -> Controls... -> Key Binds...` from either the title screen or the pause menu to use Controlling over Minecraft's blurred background, and return straight to `Controls` on `Done` or `Escape`. You can also open it directly with `/controlling` or from Mod Menu. ([#1](https://github.com/MarrowMC/controlling/pull/1))
+- **Searchables Syntax and Autocomplete**: Find bindings by name, `category:`, or `key:` with inline syntax highlighting, quoted multi-word terms, and a 7-row caret-aware autocomplete dropdown. Press `Ctrl+F` to focus, right-click or press `x` to clear, and press `Escape` twice to blur and then close. ([#1](https://github.com/MarrowMC/controlling/pull/1))
+- **Filters, Sorting, and Available Keys**: Filter to `Show Conflicts` or `Show Unbound`, cycle all 5 sort orders (`None`, `A->Z`, `Z->A`, `Key A->Z`, `Key Z->A`), or click `Toggle Free` to list and search every unbound keyboard and mouse key from Minecraft's 255 known keys. ([#1](https://github.com/MarrowMC/controlling/pull/1))
+- **Live Rebinding and Conflict Tooltips**: Rebind vanilla and Marrow mod `TBL_KEYBIND` entries to any SDL3 keyboard key, mouse button (including Mouse 4 and Mouse 5+), or modifier chord, or press `Escape` to unbind without closing the screen. Conflicts show yellow or gold brackets, a `3px` marker bar, and a hover tooltip listing every conflicting binding, with per-row `Reset`, two-click `Reset Keys` -> `Confirm?`, and automatic `options.txt` saving. ([#1](https://github.com/MarrowMC/controlling/pull/1))
+
+### Key Binds Screen & Search
+
+#### Improvements
+
+- Added a clean-room, zero-allocation Searchables scanner, bounded-depth parser, predicate compiler, formatter, quoting rules (`"`, `'`, `` ` ``), Unicode case-folding, and centered 7-row autocomplete state machine in `search.blood`. ([`63a9e0c`](https://github.com/MarrowMC/controlling/commit/63a9e0c037b226412c1bfb02052d7e0769a3fb9a))
+- Added the native `kit_vanilla` dark-slate 9-slice `Key Binds` screen (`screen.blood`) on the integer pixel grid with a single recessed scrollable list well, chunky pixel scrollbar, `Available Keys` tooltip-style badges, and HUD exclusion bounds. ([`63a9e0c`](https://github.com/MarrowMC/controlling/commit/63a9e0c037b226412c1bfb02052d7e0769a3fb9a))
+- Wired `HOOK_SCREEN_LIFECYCLE` (`on_screen_lifecycle`) to synchronously replace exact vanilla `KeyBindsScreen` opens on both `TitleScreen` and `PauseScreen` with `SCREEN_REPLACE_RETURN_TO_PARENT | SCREEN_REPLACE_MENU_BG` (plus `SCREEN_REPLACE_PAUSE` when pausing), honor `Ui.is_screen_suspended()`, and support `SCREEN_EVENT_OPEN_CONFIG` (`has_config_screen: true`). ([#1](https://github.com/MarrowMC/controlling/pull/1))
+- Wired `Ui.text_edit` with `EDIT_FLAG_NO_HISTORY | EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT`, `Ui.text_edit_cursor`, `Ui.text_edit_set_cursor` for mid-string autocomplete insertion, and `Ui.text_edit_set_spans` for inline `#669BBC` keys, `#EECC77` terms, and red underlined invalid keys. ([#1](https://github.com/MarrowMC/controlling/pull/1))
+- Added `minecraft:ui.button.click` feedback on `SOUND_SOURCE_UI` via `Ui.play_client_sound`, pointer/I-beam cursor hints via `Ui.request_cursor`, wider footer button horizontal padding (`22 px`), and a higher-opacity autocomplete popover background. ([#1](https://github.com/MarrowMC/controlling/pull/1))
+
+### Keybind Sync, Capture & Conflicts
+
+#### Improvements
+
+- Added `host_sync.blood` to mirror `Options.keyMappings` (vanilla and Marrow `TBL_KEYBIND` entries, including `KEYMOD_*` label prefixes and `KEYCTX_*` contexts) and `InputConstants.Key.NAME_MAP` whenever `Input.keybinds_revision()` changes, and to drain `keybind_set`, `keybind_reset`, `keybind_reset_all`, and `keybind_save` through `marrow.InputWrite`. ([#1](https://github.com/MarrowMC/controlling/pull/1))
+- Wired `Input.raw_events` in `on_input` to capture all SDL3 keyboard scancodes (including unmapped `code == -1` keys), mouse buttons `1..32` (with click-through suppression), modifier-chord press/release sequences on `TBL_KEYBIND` entries, and `Escape` unbinding without closing the screen. ([#1](https://github.com/MarrowMC/controlling/pull/1))
+- Added `DisplayMode` (`All`, `None`, `Conflicting`), 5-mode `SortOrder`, `.hidden` category filtering, `FreeKeysList` (excluding `UNKNOWN`, `key.keyboard.world*`, and bound keys), CSR `ConflictMatrix`, per-row `Reset`, and two-click `Reset Keys` -> `Confirm?`. ([`63a9e0c`](https://github.com/MarrowMC/controlling/commit/63a9e0c037b226412c1bfb02052d7e0769a3fb9a))
+
+#### Bug fixes
+
+- Paired `(key_type, code)` in conflict detection so SDL3 mouse buttons `4..8` never falsely collide with keyboard keys `A..E` (`4..8`). ([`63a9e0c`](https://github.com/MarrowMC/controlling/commit/63a9e0c037b226412c1bfb02052d7e0769a3fb9a))
+- Matched vanilla Minecraft `26.4.1` `KeyBindsList$KeyEntry.refreshEntry` by ignoring unmodified vanilla-vs-vanilla default overlaps (such as `F3+<key>` `Category.DEBUG` shortcuts), while continuing to flag every rebound key and every Marrow mod `TBL_KEYBIND` conflict. ([#1](https://github.com/MarrowMC/controlling/pull/1))
+
+### Commands & Localization
+
+#### Improvements
+
+- Added 28 merged locale files under `assets/controlling/lang/` (287 entries: all 25 Controlling locales plus `options.search` from all 27 Searchables locales) and `i18n.blood` loading through `Assets.localize` with active-locale vanilla fallback. ([`63a9e0c`](https://github.com/MarrowMC/controlling/commit/63a9e0c037b226412c1bfb02052d7e0769a3fb9a))
+- Added local `CLIENT_MSG_SYSTEM` chat replies for `/controlling reload`, `/controlling status`, and `/controlling help`, plus catalog resync on reload and `MCAT` metadata in `marrow.blood` (requires Marrow `v0.3.8+` / `a7483680+`, `SDK_SCHEMA_HASH = 0x6406B20C1156427D`). ([#1](https://github.com/MarrowMC/controlling/pull/1))
+
+**Note:** Unofficial Marrow port of [jaredlll08/Controlling](https://github.com/jaredlll08/Controlling) `26.4` (`MIT`) and [jaredlll08/Searchables](https://github.com/jaredlll08/Searchables) `1.0` (`MIT`), not made by, endorsed by, or affiliated with Jaredlll08, BlameJared, or Mojang/Microsoft. See `THIRD_PARTY_NOTICES.md` for full attribution and pinned commit hashes.
+
+**Full Changelog**: https://github.com/MarrowMC/controlling/commits/v0.0.1

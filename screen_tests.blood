@@ -1,6 +1,6 @@
 namespace controlling
 
-// `marrow.SimHost` tests for `i18n.blood`, `screen.blood`, and `lib.blood`.
+// `marrow.SimHost` tests for `i18n.blood`, `host_sync.blood`, `screen.blood`, and `lib.blood`.
 
 priv fn sc_has_node(st: marrow.SimState, id: str, role: marrow.UiRole) -> bool {
     let i: u64 = 0u64
@@ -18,6 +18,17 @@ priv fn sc_find_rect(st: marrow.SimState, id: str) -> Option<marrow.Rect> {
     while i < st.tree.len() {
         if st.tree[i].id == id {
             return .Some(st.tree[i].bounds)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sc_find_label(st: marrow.SimState, id: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < st.tree.len() {
+        if st.tree[i].id == id {
+            return .Some(st.tree[i].label.clone())
         }
         i += 1u64
     }
@@ -55,7 +66,102 @@ priv fn sc_set_pointer(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: f
     })
 }
 
-test "command_parser_and_i18n_formatting" {
+priv fn sc_seed_host_keybinds(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.screen_meta.owner_mod = "controlling"
+        let kks: Vec<marrow.SimKnownKeyEntry> = Vec.new<marrow.SimKnownKeyEntry>()
+        kks.push(marrow.SimKnownKeyEntry {
+            info: marrow.KnownKeyInfo { name_hash: std.hash.xxh64("key.keyboard.unknown", 0u64), code: 0i32, key_type: marrow.KEY_TYPE_KEYBOARD, flags: marrow.KNOWN_KEY_FLAG_UNKNOWN }
+            name: "key.keyboard.unknown", display_name: "Not Bound"
+        })
+        kks.push(marrow.SimKnownKeyEntry {
+            info: marrow.KnownKeyInfo { name_hash: std.hash.xxh64("key.keyboard.world.1", 0u64), code: 100i32, key_type: marrow.KEY_TYPE_KEYBOARD, flags: 0u8 }
+            name: "key.keyboard.world.1", display_name: "World 1"
+        })
+        kks.push(marrow.SimKnownKeyEntry {
+            info: marrow.KnownKeyInfo { name_hash: std.hash.xxh64("key.keyboard.j", 0u64), code: 13i32, key_type: marrow.KEY_TYPE_KEYBOARD, flags: 0u8 }
+            name: "key.keyboard.j", display_name: "J"
+        })
+        kks.push(marrow.SimKnownKeyEntry {
+            info: marrow.KnownKeyInfo { name_hash: std.hash.xxh64("key.keyboard.w", 0u64), code: 26i32, key_type: marrow.KEY_TYPE_KEYBOARD, flags: 0u8 }
+            name: "key.keyboard.w", display_name: "W"
+        })
+        kks.push(marrow.SimKnownKeyEntry {
+            info: marrow.KnownKeyInfo { name_hash: std.hash.xxh64("key.keyboard.space", 0u64), code: 44i32, key_type: marrow.KEY_TYPE_KEYBOARD, flags: 0u8 }
+            name: "key.keyboard.space", display_name: "Space"
+        })
+        kks.push(marrow.SimKnownKeyEntry {
+            info: marrow.KnownKeyInfo { name_hash: std.hash.xxh64("key.keyboard.left.shift", 0u64), code: 225i32, key_type: marrow.KEY_TYPE_KEYBOARD, flags: 0u8 }
+            name: "key.keyboard.left.shift", display_name: "Left Shift"
+        })
+        kks.push(marrow.SimKnownKeyEntry {
+            info: marrow.KnownKeyInfo { name_hash: std.hash.xxh64("key.keyboard.mode", 0u64), code: 257i32, key_type: marrow.KEY_TYPE_KEYBOARD, flags: 0u8 }
+            name: "key.keyboard.mode", display_name: "ModeSwitch"
+        })
+        kks.push(marrow.SimKnownKeyEntry {
+            info: marrow.KnownKeyInfo { name_hash: std.hash.xxh64("key.mouse.4", 0u64), code: 4i32, key_type: marrow.KEY_TYPE_MOUSE, flags: 0u8 }
+            name: "key.mouse.4", display_name: "Button 4"
+        })
+        marrow.sim_set_known_keys(mut st, move kks)
+
+        let kbs: Vec<marrow.SimKeybindEntry> = Vec.new<marrow.SimKeybindEntry>()
+        kbs.push(marrow.SimKeybindEntry {
+            info: marrow.KeybindInfo {
+                id_hash: std.hash.xxh64("key.jump", 0u64)
+                category_hash: std.hash.xxh64("key.category.minecraft.movement", 0u64)
+                flags: 0u32, category_order: 0u32, order: 0i32
+                key_code: 44i32, default_key_code: 44i32, mod_mask: 0u16, default_mod_mask: 0u16
+                key_type: marrow.KEY_TYPE_KEYBOARD, default_key_type: marrow.KEY_TYPE_KEYBOARD
+                context: marrow.KEYBIND_CTX_UNIVERSAL
+            }
+            def_id_hash: 0u64
+            name_key: "key.jump", display_name: "Jump"
+            category_key: "key.category.minecraft.movement", category_label: "Movement"
+            key_name: "key.keyboard.space", key_label: "Space"
+            default_key_name: "key.keyboard.space", default_key_label: "Space"
+        })
+        kbs.push(marrow.SimKeybindEntry {
+            info: marrow.KeybindInfo {
+                id_hash: std.hash.xxh64("key.forward", 0u64)
+                category_hash: std.hash.xxh64("key.category.minecraft.movement", 0u64)
+                flags: 0u32, category_order: 0u32, order: 1i32
+                key_code: 26i32, default_key_code: 26i32, mod_mask: 0u16, default_mod_mask: 0u16
+                key_type: marrow.KEY_TYPE_KEYBOARD, default_key_type: marrow.KEY_TYPE_KEYBOARD
+                context: marrow.KEYBIND_CTX_UNIVERSAL
+            }
+            def_id_hash: 0u64
+            name_key: "key.forward", display_name: "Walk Forward"
+            category_key: "key.category.minecraft.movement", category_label: "Movement"
+            key_name: "key.keyboard.w", key_label: "W"
+            default_key_name: "key.keyboard.w", default_key_label: "W"
+        })
+        kbs.push(marrow.SimKeybindEntry {
+            info: marrow.KeybindInfo {
+                id_hash: std.hash.xxh64("key.ukus-armor-hud.toggle", 0u64)
+                category_hash: std.hash.xxh64("key.category.ukus-armor-hud.key", 0u64)
+                flags: marrow.KEYBIND_FLAG_MOD | marrow.KEYBIND_FLAG_SUPPORTS_MODS
+                category_order: 8u32, order: 0i32
+                key_code: 0i32, default_key_code: 0i32, mod_mask: 0u16, default_mod_mask: 0u16
+                key_type: marrow.KEY_TYPE_KEYBOARD, default_key_type: marrow.KEY_TYPE_KEYBOARD
+                context: marrow.KEYBIND_CTX_INGAME
+            }
+            def_id_hash: std.hash.xxh64("ukus-armor-hud:toggle", 0u64)
+            name_key: "key.ukus-armor-hud.toggle", display_name: "Toggle Armor Hud"
+            category_key: "key.category.ukus-armor-hud.key", category_label: "uku's Armor Hud"
+            key_name: "key.keyboard.unknown", key_label: "Not Bound"
+            default_key_name: "key.keyboard.unknown", default_key_label: "Not Bound"
+        })
+        marrow.sim_set_keybinds(mut st, move kbs)
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_build_spans_zero_alloc(q: str, mut sc: SearchScratch, mut out: [marrow.TextStyleSpan]) -> u64 {
+    parse_query(q, mut sc)
+    build_style_spans(sc, mut out)
+}
+
+test "command_parser_i18n_and_style_spans_zero_alloc" {
     assert parse_client_command("controlling") == .Open
     assert parse_client_command("  CONTROLLING  ") == .Open
     assert parse_client_command("controlling open") == .Open
@@ -78,11 +184,24 @@ test "command_parser_and_i18n_formatting" {
     assert format_duplicate_tooltip("Prefix %s suffix", "Jump") == "Prefix Jump suffix"
     assert format_duplicate_tooltip("No placeholder", "Jump") == "No placeholder Jump"
     assert format_duplicate_tooltip("", "Jump") == "Jump"
+
+    let sc: SearchScratch = search_scratch_new()
+    let empty_sp: marrow.TextStyleSpan = marrow.TextStyleSpan { start: 0u32, end: 0u32, rgba: 0u32, flags: 0u8 }
+    let spans: [marrow.TextStyleSpan; 16] = [empty_sp; 16]
+    let n: u64 = sc_build_spans_zero_alloc("category:move bad:x jump", mut sc, mut spans)
+    assert n == 4u64
+    assert spans[0u64] == marrow.TextStyleSpan { start: 0u32, end: 8u32, rgba: COLOR_SEARCH_KEY, flags: 0u8 }
+    assert spans[1u64] == marrow.TextStyleSpan { start: 9u32, end: 13u32, rgba: COLOR_SEARCH_TERM, flags: 0u8 }
+    assert spans[2u64] == marrow.TextStyleSpan { start: 14u32, end: 17u32, rgba: COLOR_SEARCH_INVALID, flags: marrow.TEXT_SPAN_FLAG_UNDERLINE }
+    assert spans[3u64] == marrow.TextStyleSpan { start: 18u32, end: 19u32, rgba: COLOR_SEARCH_TERM, flags: 0u8 }
 }
 
 test "simhost_lifecycle_commands_two_step_escape_and_no_leak" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.screen_meta.owner_mod = "controlling"
+    })
 
     provide { marrow.SimHost(s) } {
         on_init()
@@ -104,14 +223,27 @@ test "simhost_lifecycle_commands_two_step_escape_and_no_leak" {
         assert foreign_ok
         marrow.sim_set_gui_screen(s, false, 0u32)
 
-        // Unrelated command passes through uncancelled.
+        // Unrelated command passes through uncancelled; status/reload/help cancel cleanly.
         marrow.sim_set_event_cancelled(s, false)
         marrow.sim_set_command_text(s, "help")
         on_client_command()
         assert !marrow.sim_event_cancelled(s)
 
-        // Deferred open while ChatScreen is open.
+        marrow.sim_set_command_text(s, "controlling status")
+        on_client_command()
+        assert marrow.sim_event_cancelled(s)
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_command_text(s, "controlling reload")
+        on_client_command()
+        assert marrow.sim_event_cancelled(s)
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_command_text(s, "controlling help")
+        on_client_command()
+        assert marrow.sim_event_cancelled(s)
+
+        // Deferred open while another screen is open.
         marrow.sim_set_gui_screen(s, true, 0u32)
+        marrow.sim_set_event_cancelled(s, false)
         marrow.sim_set_command_text(s, "controlling")
         on_client_command()
         assert marrow.sim_event_cancelled(s)
@@ -122,7 +254,7 @@ test "simhost_lifecycle_commands_two_step_escape_and_no_leak" {
         assert marrow.Ui.gui_screen_open()
         assert marrow.Ui.gui_screen_id() == SCREEN_ID.to_u32()
 
-        // First render requests focus on qualified search ID and renders honest unsynced state.
+        // First render auto-focuses search (via qualified ID parity) and shows loading state before catalog sync.
         marrow.sim_advance_frame(s)
         sc_set_viewport(s, 640i32, 360i32)
         on_hud_2d()
@@ -132,6 +264,7 @@ test "simhost_lifecycle_commands_two_step_escape_and_no_leak" {
             assert sc_has_node(st, UI_ID_TITLE, .Text)
             assert sc_has_node(st, UI_ID_SEARCH, .Input)
             assert sc_has_node(st, UI_ID_EMPTY_MSG, .Text)
+            assert sc_has_node(st, UI_ID_AC_PANEL, .Panel)
             assert sc_has_node(st, UI_ID_TOGGLE_FREE, .Button)
             assert sc_has_node(st, UI_ID_SORT, .Button)
             assert sc_has_node(st, UI_ID_SHOW_NONE, .Button)
@@ -139,11 +272,19 @@ test "simhost_lifecycle_commands_two_step_escape_and_no_leak" {
             assert sc_has_node(st, UI_ID_RESET_ALL, .Button)
             assert sc_has_node(st, UI_ID_DONE, .Button)
             assert st.exclusions.len() == 1u64
-            st.ui_focused_id == search_focus_hash()
+            st.focused_id == UI_ID_SEARCH
         })
         assert focus_ok
 
-        // Simulate Ctrl+F focusing search, then two-step Escape (1st blurs, 2nd closes).
+        // Two-step Escape (1st blurs search, 2nd closes).
+        marrow.sim_advance_frame(s)
+        marrow.sim_tap_key(s, marrow.KEY_ESCAPE)
+        marrow.sim_set_event_cancelled(s, false)
+        on_input()
+        assert marrow.sim_event_cancelled(s)
+        assert marrow.Ui.gui_screen_open()
+
+        // Ctrl+F re-focuses search, then 1st Escape blurs and 2nd closes.
         marrow.sim_advance_frame(s)
         std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
             st.key_mods = marrow.MOD_CTRL
@@ -161,14 +302,14 @@ test "simhost_lifecycle_commands_two_step_escape_and_no_leak" {
         marrow.sim_set_event_cancelled(s, false)
         on_input()
         assert marrow.sim_event_cancelled(s)
-        assert marrow.Ui.gui_screen_open() // still open after first Escape!
+        assert marrow.Ui.gui_screen_open()
 
         marrow.sim_advance_frame(s)
         marrow.sim_tap_key(s, marrow.KEY_ESCAPE)
         marrow.sim_set_event_cancelled(s, false)
         on_input()
         assert marrow.sim_event_cancelled(s)
-        assert !marrow.Ui.gui_screen_open() // closed on second Escape!
+        assert !marrow.Ui.gui_screen_open()
 
         // Deferred open expires after PENDING_OPEN_TIMEOUT_TICKS.
         marrow.sim_advance_frame(s)
@@ -194,6 +335,303 @@ test "simhost_lifecycle_commands_two_step_escape_and_no_leak" {
         on_shutdown()
         on_init()
         assert !marrow.Ui.gui_screen_open()
+        on_shutdown()
+    }
+}
+
+test "simhost_screen_lifecycle_replace_keybinds_open_config_and_suspend" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    sc_seed_host_keybinds(s)
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+
+        // Non-KeyBindsScreen and non-exact subclasses are ignored.
+        marrow.sim_set_screen_event(s, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_PRE
+            screen_kind: marrow.SCREEN_KIND_OPTIONS
+            flags: marrow.SCREEN_EV_HAS_PARENT | marrow.SCREEN_EV_EXACT_CLASS
+            width: 0u16, height: 0u16, class_hash: 1u64, parent_class_hash: 2u64, target_mod_hash: 0u64
+        }))
+        on_screen_lifecycle()
+        assert !marrow.Ui.gui_screen_open()
+
+        marrow.sim_set_screen_event(s, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_PRE
+            screen_kind: marrow.SCREEN_KIND_KEY_BINDS
+            flags: marrow.SCREEN_EV_HAS_PARENT
+            width: 0u16, height: 0u16, class_hash: 1u64, parent_class_hash: 2u64, target_mod_hash: 0u64
+        }))
+        on_screen_lifecycle()
+        assert !marrow.Ui.gui_screen_open()
+
+        // Exact KeyBindsScreen from TitleScreen (no IN_WORLD, PAUSES set) replaces synchronously.
+        marrow.sim_set_screen_event(s, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_PRE
+            screen_kind: marrow.SCREEN_KIND_KEY_BINDS
+            flags: marrow.SCREEN_EV_HAS_PARENT | marrow.SCREEN_EV_EXACT_CLASS | marrow.SCREEN_EV_PAUSES
+            width: 0u16, height: 0u16, class_hash: 1u64, parent_class_hash: 2u64, target_mod_hash: 0u64
+        }))
+        on_screen_lifecycle()
+        assert marrow.Ui.gui_screen_open()
+        assert marrow.Ui.gui_screen_id() == SCREEN_ID.to_u32()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            assert st.screen_meta.replaced_screen_id == SCREEN_ID
+            let want: u32 = marrow.SCREEN_REPLACE_RETURN_TO_PARENT | marrow.SCREEN_REPLACE_MENU_BG | marrow.SCREEN_REPLACE_PAUSE
+            assert st.screen_meta.replaced_screen_flags == want
+            assert st.screen_meta.has_parent_screen
+        })
+        marrow.sim_set_screen_event(s, .None)
+
+        // While suspended behind a child screen, tick and hud_2d do not close or draw.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.screen_meta.suspended_for_vanilla_child = true
+        })
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        on_client_tick()
+        on_hud_2d()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            assert st.tree.len() == 0u64 && st.surfaces.len() == 0u64
+            st.screen_meta.suspended_for_vanilla_child = false
+        })
+
+        // Resuming draws all 3 synced bindings (vanilla + ukusarmorhud TBL_KEYBIND).
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        on_hud_2d()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            sc_assert_sharp_and_balanced(st)
+            assert sc_has_node(st, "controlling.row.key.jump.bind", .Button)
+            assert sc_has_node(st, "controlling.row.key.forward.bind", .Button)
+            assert sc_has_node(st, "controlling.row.key.ukus-armor-hud.toggle.bind", .Button)
+        })
+
+        // Close and test OPEN_CONFIG pushed over a parent mod screen (e.g. Mod Menu = 10).
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, UI_ID_DONE)
+        on_hud_2d()
+
+        marrow.sim_set_gui_screen(s, true, 10u32)
+        marrow.sim_set_screen_event(s, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+            screen_kind: marrow.SCREEN_KIND_MARROW
+            flags: 0u32, width: 0u16, height: 0u16, class_hash: 0u64, parent_class_hash: 0u64
+            target_mod_hash: std.hash.xxh64("other_mod", 0u64)
+        }))
+        on_screen_lifecycle()
+        assert marrow.Ui.gui_screen_id() == 10u32
+
+        marrow.sim_set_screen_event(s, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+            screen_kind: marrow.SCREEN_KIND_MARROW
+            flags: 0u32, width: 0u16, height: 0u16, class_hash: 0u64, parent_class_hash: 0u64
+            target_mod_hash: std.hash.xxh64("controlling", 0u64)
+        }))
+        on_screen_lifecycle()
+        marrow.sim_set_screen_event(s, .None)
+        assert marrow.Ui.gui_screen_id() == SCREEN_ID.to_u32()
+
+        // External close event cleans up cleanly.
+        marrow.sim_set_gui_screen(s, false, 0u32)
+        marrow.sim_set_screen_event(s, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_CLOSE
+            screen_kind: marrow.SCREEN_KIND_MARROW
+            flags: 0u32, width: 0u16, height: 0u16, class_hash: 0u64, parent_class_hash: 0u64
+            target_mod_hash: 0u64
+        }))
+        on_screen_lifecycle()
+        marrow.sim_set_screen_event(s, .None)
+        on_shutdown()
+    }
+}
+
+test "simhost_raw_capture_rebind_mouse4_unmapped_chord_escape_and_caret_spans" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    sc_seed_host_keybinds(s)
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+        marrow.sim_set_command_text(s, "controlling")
+        on_client_command()
+        assert marrow.Ui.gui_screen_id() == SCREEN_ID.to_u32()
+
+        let info: [marrow.KeybindInfo; 4] = [marrow.keybind_info_empty(); 4]
+
+        // 1. Click Jump bind button -> capture W (26) -> real conflict with Walk Forward + save.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, "controlling.row.key.jump.bind")
+        on_hud_2d()
+
+        marrow.sim_advance_frame(s)
+        marrow.sim_set_event_cancelled(s, false)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_raw_input_event(mut st, .Some(marrow.RawInputEvent {
+                kind: marrow.RAW_INPUT_KEY, action: marrow.RAW_INPUT_ACTION_PRESS,
+                mods: 0u8, flags: 0u8, code: 87i32, native_code: 26i32,
+            }))
+        })
+        on_input()
+        assert marrow.sim_event_cancelled(s)
+        assert marrow.Input.keybinds(0u32, mut info) == 3u32
+        assert info[0u64].key_code == 26i32
+        assert (info[0u64].flags & marrow.KEYBIND_FLAG_CONFLICT) != 0u32
+        assert (info[1u64].flags & marrow.KEYBIND_FLAG_CONFLICT) != 0u32
+
+        // 2. Capture unmapped SDL3 scancode (code = -1, native_code = 257 = key.keyboard.mode).
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, "controlling.row.key.jump.bind")
+        on_hud_2d()
+
+        marrow.sim_advance_frame(s)
+        marrow.sim_set_event_cancelled(s, false)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_raw_input_event(mut st, .Some(marrow.RawInputEvent {
+                kind: marrow.RAW_INPUT_KEY, action: marrow.RAW_INPUT_ACTION_PRESS,
+                mods: 0u8, flags: 0u8, code: -1i32, native_code: 257i32,
+            }))
+        })
+        on_input()
+        assert marrow.sim_event_cancelled(s)
+        assert marrow.Input.keybinds(0u32, mut info) == 3u32
+        assert info[0u64].key_code == 257i32
+
+        // 3. Capture Mouse 4 (GLFW 3, SDL 4); verify suppress_frame_click blocks Done on next frame.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, "controlling.row.key.jump.bind")
+        on_hud_2d()
+
+        marrow.sim_advance_frame(s)
+        marrow.sim_set_event_cancelled(s, false)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_raw_input_event(mut st, .Some(marrow.RawInputEvent {
+                kind: marrow.RAW_INPUT_MOUSE_BTN, action: marrow.RAW_INPUT_ACTION_PRESS,
+                mods: 0u8, flags: 0u8, code: 3i32, native_code: 4i32,
+            }))
+        })
+        on_input()
+        assert marrow.sim_event_cancelled(s)
+        assert marrow.Input.keybinds(0u32, mut info) == 3u32
+        assert info[0u64].key_type == marrow.KEY_TYPE_MOUSE && info[0u64].key_code == 4i32
+
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, UI_ID_DONE)
+        on_hud_2d()
+        assert marrow.Ui.gui_screen_open() // click-through suppressed!
+
+        // 4. Capture Escape to unbind without closing the screen.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, "controlling.row.key.jump.bind")
+        on_hud_2d()
+
+        marrow.sim_advance_frame(s)
+        marrow.sim_set_event_cancelled(s, false)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_raw_input_event(mut st, .Some(marrow.RawInputEvent {
+                kind: marrow.RAW_INPUT_KEY, action: marrow.RAW_INPUT_ACTION_PRESS,
+                mods: 0u8, flags: 0u8, code: 256i32, native_code: 41i32,
+            }))
+        })
+        on_input()
+        assert marrow.sim_event_cancelled(s)
+        assert marrow.Ui.gui_screen_open()
+        assert marrow.Input.keybinds(0u32, mut info) == 3u32
+        assert (info[0u64].flags & marrow.KEYBIND_FLAG_UNBOUND) != 0u32
+
+        // 5. Modifier chord Shift + J on TBL_KEYBIND `key.ukus-armor-hud.toggle`.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, "controlling.row.key.ukus-armor-hud.toggle.bind")
+        on_hud_2d()
+
+        let chord: [marrow.RawInputEvent; 4] = [
+            marrow.RawInputEvent { kind: marrow.RAW_INPUT_KEY, action: marrow.RAW_INPUT_ACTION_PRESS, mods: 0u8, flags: 0u8, code: 340i32, native_code: 225i32 },
+            marrow.RawInputEvent { kind: marrow.RAW_INPUT_KEY, action: marrow.RAW_INPUT_ACTION_PRESS, mods: marrow.MOD_SHIFT, flags: 0u8, code: 74i32, native_code: 13i32 },
+            marrow.RawInputEvent { kind: marrow.RAW_INPUT_KEY, action: marrow.RAW_INPUT_ACTION_RELEASE, mods: marrow.MOD_SHIFT, flags: 0u8, code: 74i32, native_code: 13i32 },
+            marrow.RawInputEvent { kind: marrow.RAW_INPUT_KEY, action: marrow.RAW_INPUT_ACTION_RELEASE, mods: 0u8, flags: 0u8, code: 340i32, native_code: 225i32 },
+        ]
+        marrow.sim_advance_frame(s)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            marrow.sim_set_raw_input_events(mut st, chord)
+        })
+        on_input()
+        assert marrow.Input.keybinds(0u32, mut info) == 3u32
+        assert info[2u64].key_code == 13i32 && info[2u64].mod_mask == marrow.KEYBIND_MOD_SHIFT
+
+        // Render and verify synced label has `SHIFT + J` prefix.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        on_hud_2d()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            assert sc_find_label(st, "controlling.row.key.ukus-armor-hud.toggle.val") == .Some("SHIFT + J")
+        })
+
+        // 6. Per-row Reset on Jump, then two-click Reset All.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, "controlling.row.key.jump.reset")
+        on_hud_2d()
+        assert marrow.Input.keybinds(0u32, mut info) == 3u32
+        assert info[0u64].key_code == 44i32 && (info[0u64].flags & marrow.KEYBIND_FLAG_DEFAULT) != 0u32
+
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, UI_ID_RESET_ALL)
+        on_hud_2d()
+        assert marrow.Input.keybinds(0u32, mut info) == 3u32
+        assert info[2u64].key_code == 13i32 // still armed, not yet reset
+
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, UI_ID_RESET_ALL)
+        on_hud_2d()
+        assert marrow.Input.keybinds(0u32, mut info) == 3u32
+        assert info[2u64].key_code == 0i32 && info[2u64].mod_mask == 0u16
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            assert st.keybinds.saves >= 6u32
+        })
+
+        // 7. Mid-string caret autocomplete + inline syntax-highlight spans.
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.focused_id = UI_ID_SEARCH.clone()
+            let _ = st.input_values.insert(UI_ID_SEARCH.clone(), "cat name:jump")
+            let _ = st.text_edit_cursors.insert(UI_ID_SEARCH.clone(), 2u32)
+        })
+        on_hud_2d()
+
+        // Accept `category` at mid-string cursor 2 -> `category: name:jump` with cursor 9!
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        marrow.sim_click(s, "controlling.ac.0")
+        on_hud_2d()
+
+        marrow.sim_advance_frame(s)
+        sc_set_viewport(s, 640i32, 360i32)
+        on_hud_2d()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            assert st.text_edit_cursors.lookup(UI_ID_SEARCH) == .Some(9u32)
+            assert sc_find_label(st, UI_ID_SEARCH) == .Some("category: name:jump")
+            let .Some(sps) = st.text_edit_spans.get_view(UI_ID_SEARCH) else {
+                assert false
+                return
+            }
+            // `category` (Key), `name` (Key), `jump` (Term).
+            assert sps.len() == 3u64
+            assert sps[0u64].rgba == COLOR_SEARCH_KEY
+            assert sps[1u64].rgba == COLOR_SEARCH_KEY
+            assert sps[2u64].rgba == COLOR_SEARCH_TERM
+        })
+
         on_shutdown()
     }
 }
@@ -241,8 +679,9 @@ test "simhost_populated_screen_resolutions_interactions_and_i18n" {
                 } else {
                     assert false
                 }
-                assert sc_has_node(st, "controlling.row.0.bind", .Button)
-                assert sc_has_node(st, "controlling.row.0.reset", .Button)
+                assert sc_has_node(st, "controlling.row.key.jump.bind", .Button)
+                assert sc_has_node(st, "controlling.row.key.jump.reset", .Button)
+                assert sc_has_node(st, "controlling.row.key.jump.val", .Text)
             })
             si += 1u64
         }
@@ -252,7 +691,7 @@ test "simhost_populated_screen_resolutions_interactions_and_i18n" {
         sc_set_viewport(s, 640i32, 360i32)
         let _: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
         let btn_r_opt: Option<marrow.Rect> = std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.Rect>>(s, |mut st: marrow.SimState| -> Option<marrow.Rect> {
-            sc_find_rect(st, "controlling.row.0.bind")
+            sc_find_rect(st, "controlling.row.key.jump.bind")
         })
         let .Some(btn_r) = btn_r_opt else {
             assert false
@@ -280,6 +719,7 @@ test "simhost_populated_screen_resolutions_interactions_and_i18n" {
         marrow.sim_click(s, "controlling.ac.0")
         let _: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
         assert cs.search_text == "category:"
+        assert cs.pending_cursor == 9i32
         std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
             sc_assert_sharp_and_balanced(st)
             assert sc_has_node(st, UI_ID_AC_PANEL, .Panel)
@@ -307,6 +747,7 @@ test "simhost_populated_screen_resolutions_interactions_and_i18n" {
         let _: ScreenFrameResult = render_keybinds_screen(mut cs, lbl, 2.0f32, 2.0f32, 0.0f32)
         std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
             sc_assert_sharp_and_balanced(st)
+            assert sc_has_node(st, "controlling.free.key.keyboard.g", .Text)
         })
 
         marrow.sim_advance_frame(s)

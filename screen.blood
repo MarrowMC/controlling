@@ -3,9 +3,10 @@ namespace controlling
 // Native Minecraft pixel-art `Key Binds` screen built strictly on `kit_vanilla`
 // and `marrow.Ui` (integer pixel grid, `radius_px == 0`, stepped-notch 9-slice
 // dark-slate panel, single recessed inset well, chunky pixel scrollbar, sharp
-// autocomplete popover, and vanilla-style hover tooltips).
+// autocomplete popover, inline Searchables syntax-highlight spans, and
+// vanilla-style hover tooltips).
 
-/// Non-zero local screen ID passed to `marrow.Ui.open_local_screen` (`0x4354` = `"CT"`).
+/// Non-zero local screen ID passed to `marrow.Ui.open_local_screen_ex` / `replace_opening_screen` (`0x4354` = `"CT"`).
 pub const SCREEN_ID: u16 = 0x4354u16
 
 /// Semantic widget ID for the outer screen panel.
@@ -41,7 +42,8 @@ pub const UI_ID_AC_PANEL: str = "controlling.ac.panel"
 /// Semantic widget ID for the empty-state message label.
 pub const UI_ID_EMPTY_MSG: str = "controlling.list.empty"
 
-priv const BACKDROP_RGBA: u32 = 0x000000AAu32
+priv const BACKDROP_RGBA: u32 = 0x00000099u32
+priv const BACKDROP_MENU_BG_RGBA: u32 = 0x0000004Cu32
 priv const COLOR_WHITE: u32 = 0xFFFFFFFFu32
 priv const COLOR_TEXT: u32 = 0xE8EBF2FFu32
 priv const COLOR_MUTED: u32 = 0x9AA0ACFFu32
@@ -51,8 +53,8 @@ priv const COLOR_GOLD: u32 = 0xFFAA00FFu32
 priv const COLOR_ROW_HOVER: u32 = 0xFFFFFF12u32
 priv const COLOR_ROW_SELECTED: u32 = 0xFFFF551Cu32
 priv const COLOR_CAT_RULE: u32 = 0x4A4E58FFu32
-priv const COLOR_AC_BG: u32 = 0x08080CECu32
-priv const COLOR_AC_HOVER: u32 = 0x262832F4u32
+priv const COLOR_AC_BG: u32 = 0x0A0B0FFCu32
+priv const COLOR_AC_HOVER: u32 = 0x282B36FFu32
 priv const COLOR_AC_BORDER: u32 = 0x5A5E6BFFu32
 priv const COLOR_AC_SCROLL: u32 = 0x8A90A0FFu32
 priv const COLOR_BADGE_BG: u32 = 0x100010F0u32
@@ -78,9 +80,10 @@ priv const LIST_PAD_Y: f32 = 2.0f32
 priv const LIST_SCROLL_STEP: f32 = 22.0f32
 priv const AC_ROW_H: f32 = 12.0f32
 priv const AC_GAP_Y: f32 = 2.0f32
-priv const RESET_BTN_W: f32 = 50.0f32
-priv const MAX_PANEL_INNER_W: f32 = 460.0f32
-priv const MIN_SMALL_BTN_W: f32 = 84.0f32
+priv const RESET_BTN_W: f32 = 52.0f32
+priv const FOOTER_BTN_PAD_X: f32 = 22.0f32
+priv const MAX_PANEL_INNER_W: f32 = 500.0f32
+priv const MIN_SMALL_BTN_W: f32 = 96.0f32
 priv const MAX_PANEL_H: f32 = 460.0f32
 
 /// Result returned from one frame of `render_keybinds_screen`.
@@ -190,6 +193,22 @@ priv fn draw_plain(s: str, x: f32, y: f32, rgba: u32, shadow: bool) needs { marr
     marrow.Ui.glyph_run("", s, snap(x), snap(y), 0u8, 1.0f32, rgba, flags)
 }
 
+priv fn draw_section_header(label: str, inner_well: marrow.Rect, row_x: f32, row_w: f32, ry: f32, lh: f32) needs { marrow.Ui } {
+    let cw: f32 = measure_plain(label)
+    let cx: f32 = snap(max_f(row_x, inner_well.x + (inner_well.w - cw) * 0.5f32))
+    let cy: f32 = snap(ry + LIST_ROW_H - lh - 3.0f32)
+    let rule_y: f32 = snap(cy + lh * 0.5f32)
+    if cx - row_x > 10.0f32 {
+        fill_rect(row_x, rule_y, cx - row_x - 6.0f32, 1.0f32, COLOR_CAT_RULE)
+    }
+    let right_start: f32 = cx + snap(cw) + 6.0f32
+    let row_end: f32 = row_x + row_w
+    if row_end - right_start > 4.0f32 {
+        fill_rect(right_start, rule_y, row_end - right_start, 1.0f32, COLOR_CAT_RULE)
+    }
+    draw_plain(label, cx, cy, COLOR_WHITE, true)
+}
+
 priv fn draw_clipped_button(
     th: kit_vanilla.VanillaTheme,
     id: str,
@@ -201,16 +220,19 @@ priv fn draw_clipped_button(
     marrow.Ui.push_clip(r)
     let clicked: bool = kit_vanilla.mc_button_sdk(th, id, label, enabled, r)
     marrow.Ui.pop_clip()
-    enabled && allow_click && clicked
+    let fired: bool = enabled && allow_click && clicked
+    if fired {
+        play_ui_click()
+    }
+    fired
 }
 
-/// Draws a beveled button with a custom-colored, plain-measured, inset-clipped label.
-///
-/// Avoids `§` formatting codes so centering stays exact regardless of `OP_UI_MEASURE_TEXT`
-/// rich-flag handling.
+/// Draws a beveled keybind button with plain-measured, inset-clipped, colored
+/// conflict brackets (`[ key ]`) and active-capture chevrons + underline (`> key <`).
 priv fn draw_key_button(
     th: kit_vanilla.VanillaTheme,
     id: str,
+    val_id: str,
     key_label: str,
     conflict: ConflictKind,
     selected: bool,
@@ -219,7 +241,7 @@ priv fn draw_key_button(
     r: marrow.Rect,
 ) -> bool needs { marrow.Ui } {
     let clicked: bool = kit_vanilla.mc_button_sdk(th, id, "", true, r)
-    let pad: f32 = 3.0f32
+    let pad: f32 = 4.0f32
     let inner_w: f32 = max_f(0.0f32, r.w - pad * 2.0f32)
     let inner_h: f32 = max_f(0.0f32, r.h - 2.0f32)
     if inner_w > 0.0f32 && inner_h > 0.0f32 {
@@ -247,7 +269,9 @@ priv fn draw_key_button(
             draw_plain("[ ", cx, ty, if selected { COLOR_WHITE } else { br_col }, true)
             cx = snap(cx + w_br_l)
         }
-        draw_plain(key_label, cx, ty, COLOR_WHITE, true)
+        if !key_label.is_empty() {
+            marrow.Ui.glyph_run(val_id, key_label, snap(cx), ty, 0u8, 1.0f32, COLOR_WHITE, marrow.GLYPH_FLAG_SHADOW)
+        }
         cx = snap(cx + w_key)
         if has_col {
             draw_plain(" ]", cx, ty, if selected { COLOR_WHITE } else { br_col }, true)
@@ -262,14 +286,19 @@ priv fn draw_key_button(
         }
         marrow.Ui.pop_clip()
     }
-    allow_click && clicked
+    let fired: bool = allow_click && clicked
+    if fired {
+        play_ui_click()
+    }
+    fired
 }
 
 /// Computes `(small_btn_w, col_w, inner_w)` so all 4 top-row buttons and 2 bottom-row
-/// buttons align to exact integer pixels without resizing when cycling `Sort` or filters.
+/// buttons align to exact integer pixels with comfortable horizontal padding and zero
+/// width jitter when cycling `Sort` or toggling filters.
 priv fn compute_grid_widths(lbl: Labels, vw: f32) -> (f32, f32, f32) needs { marrow.Ui } {
     let need_small: f32 = MIN_SMALL_BTN_W
-    let pad: f32 = 12.0f32
+    let pad: f32 = FOOTER_BTN_PAD_X
     need_small = max_f(need_small, std.f32.ceil(measure_plain(lbl.toggle_free)) + pad)
     need_small = max_f(need_small, std.f32.ceil(measure_plain(lbl.show_none)) + pad)
     need_small = max_f(need_small, std.f32.ceil(measure_plain(lbl.show_conflicts)) + pad)
@@ -281,10 +310,10 @@ priv fn compute_grid_widths(lbl: Labels, vw: f32) -> (f32, f32, f32) needs { mar
     need_small = max_f(need_small, std.f32.ceil(measure_plain(format_sort_label(lbl, .KeyZa))) + pad)
 
     let need_col: f32 = max_f(
-        std.f32.ceil(measure_plain(lbl.reset_all)) + 14.0f32,
+        std.f32.ceil(measure_plain(lbl.reset_all)) + pad,
         max_f(
-            std.f32.ceil(measure_plain(lbl.confirm_reset)) + 14.0f32,
-            std.f32.ceil(measure_plain(lbl.done)) + 14.0f32,
+            std.f32.ceil(measure_plain(lbl.confirm_reset)) + pad,
+            std.f32.ceil(measure_plain(lbl.done)) + pad,
         ),
     )
     let from_col: f32 = std.f32.ceil((need_col - SUB_GAP) * 0.5f32)
@@ -296,6 +325,13 @@ priv fn compute_grid_widths(lbl: Labels, vw: f32) -> (f32, f32, f32) needs { mar
     let col_w: f32 = small_w * 2.0f32 + SUB_GAP
     let inner_w: f32 = col_w * 2.0f32 + COL_GAP
     (small_w, col_w, inner_w)
+}
+
+priv fn stage_search_spans(sc: SearchScratch) needs { marrow.Ui } {
+    let empty_sp: marrow.TextStyleSpan = marrow.TextStyleSpan { start: 0u32, end: 0u32, rgba: 0u32, flags: 0u8 }
+    let spans: [marrow.TextStyleSpan; 128] = [empty_sp; 128]
+    let cnt: u64 = build_style_spans(sc, mut spans)
+    marrow.Ui.text_edit_set_spans(UI_ID_SEARCH, spans[0u64..cnt])
 }
 
 /// Renders and updates one frame of the Controlling `Key Binds` screen.
@@ -318,6 +354,7 @@ pub fn render_keybinds_screen(
     let suppress_click: bool = cs.suppress_frame_click
     cs.suppress_frame_click = false
     let capturing: bool = ctrl_is_capturing(cs)
+    let want_cursor: u8 = marrow.CURSOR_DEFAULT
 
     // Apply pending focus transition before emitting `Ui.text_edit`.
     if cs.focus_request == FOCUS_REQ_SEARCH {
@@ -328,9 +365,10 @@ pub fn render_keybinds_screen(
         cs.focus_request = FOCUS_REQ_NONE
     }
 
-    // Full-viewport dimmed backdrop on Bg layer; capture mouse so clicks never reach the world.
+    // Full-viewport dimmed backdrop on Bg layer (lighter when vanilla's blurred menu bg is behind us).
     marrow.Ui.push_layer(.Bg)
-    fill_rect(0.0f32, 0.0f32, vw, vh, BACKDROP_RGBA)
+    let bg_rgba: u32 = if cs.menu_bg_active { BACKDROP_MENU_BG_RGBA } else { BACKDROP_RGBA }
+    fill_rect(0.0f32, 0.0f32, vw, vh, bg_rgba)
     marrow.Ui.pop_layer()
     marrow.Ui.capture_mouse()
 
@@ -369,6 +407,9 @@ pub fn render_keybinds_screen(
     let ac_r_pre: marrow.Rect = marrow.rect(search_r.x, ac_y, search_r.w, ac_h_pre)
     let over_ac_pre: bool = ac_shown_pre > 0u32 && point_in_rect(pointer_x, pointer_y, ac_r_pre)
     let over_search: bool = point_in_rect(pointer_x, pointer_y, search_r)
+    if over_search && !capturing {
+        want_cursor = marrow.CURSOR_IBEAM
+    }
 
     // Route mouse wheel to autocomplete when focused and hovering search box or dropdown.
     let ac_consumed_scroll: bool = if ac_shown_pre > 0u32 && (over_ac_pre || over_search) && scroll_delta != 0.0f32 {
@@ -378,8 +419,19 @@ pub fn render_keybinds_screen(
         false
     }
 
-    // Run search text edit (read-only while actively capturing a keybind).
-    let edit_opts: u8 = if capturing { marrow.EDIT_FLAG_READ_ONLY } else { 0u8 }
+    // Stage pending caret override and inline Searchables syntax-highlight spans before drawing.
+    if cs.pending_cursor >= 0i32 {
+        marrow.Ui.text_edit_set_cursor(UI_ID_SEARCH, cs.pending_cursor.to_u32())
+        cs.pending_cursor = -1i32
+    }
+    stage_search_spans(cs.search_scratch)
+
+    // Run search text edit with autocomplete-friendly flags (read-only while capturing a keybind).
+    let edit_opts: u8 = if capturing {
+        marrow.EDIT_FLAG_READ_ONLY
+    } else {
+        marrow.EDIT_FLAG_NO_HISTORY | marrow.EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT
+    }
     let ir: marrow.InputResult = marrow.Ui.text_edit(
         UI_ID_SEARCH,
         cs.search_text,
@@ -389,14 +441,18 @@ pub fn render_keybinds_screen(
         edit_opts,
     )
     if !capturing {
+        let live_cur: u32 = marrow.Ui.text_edit_cursor(UI_ID_SEARCH)
         if ir.right_clicked {
             ctrl_clear_search(mut cs)
         } else if ir.changed {
-            let new_len: u32 = ir.value.len().to_u32()
-            ctrl_set_search(mut cs, ir.value, new_len)
+            ctrl_set_search(mut cs, ir.value, live_cur)
+        } else if ir.focused && live_cur != cs.search_cursor {
+            ctrl_set_cursor(mut cs, live_cur)
         }
         if ir.submitted && was_focused {
-            let _: bool = ctrl_accept_selected_suggestion(mut cs)
+            if ctrl_accept_selected_suggestion(mut cs) {
+                play_ui_click()
+            }
         }
         cs.search_focused = ir.focused
     } else {
@@ -405,7 +461,11 @@ pub fn render_keybinds_screen(
 
     let allow_base_click: bool = !suppress_click && !capturing && !over_ac_pre
     let has_query: bool = !cs.search_text.is_empty()
-    if draw_clipped_button(th, UI_ID_SEARCH_CLEAR, "x", has_query && !capturing, allow_base_click, clear_r) {
+    let clear_en: bool = has_query && !capturing
+    if clear_en && !over_ac_pre && point_in_rect(pointer_x, pointer_y, clear_r) {
+        want_cursor = marrow.CURSOR_POINTING_HAND
+    }
+    if draw_clipped_button(th, UI_ID_SEARCH_CLEAR, "x", clear_en, allow_base_click, clear_r) {
         ctrl_clear_search(mut cs)
         cs.focus_request = FOCUS_REQ_SEARCH
         cs.search_focused = true
@@ -457,23 +517,11 @@ pub fn render_keybinds_screen(
 
     marrow.Ui.push_clip(inner_well)
     if !cs.host_synced {
-        let line1: str = if cs.show_free {
-            "No host key catalog loaded"
-        } else {
-            "No host keybind catalog loaded"
-        }
-        let line2: str = if cs.show_free {
-            "Awaiting Marrow known-key SDK (GAP-CTRL-03)"
-        } else {
-            "Awaiting Marrow keybind SDK (GAP-CTRL-01)"
-        }
-        let w1: f32 = measure_plain(line1)
-        let w2: f32 = measure_plain(line2)
-        let cy: f32 = snap(inner_well.y + (inner_well.h - (lh * 2.0f32 + 4.0f32)) * 0.5f32)
-        let x1: f32 = snap(max_f(inner_well.x + 4.0f32, inner_well.x + (inner_well.w - w1) * 0.5f32))
-        let x2: f32 = snap(max_f(inner_well.x + 4.0f32, inner_well.x + (inner_well.w - w2) * 0.5f32))
-        kit_vanilla.mc_label_styled_sdk(UI_ID_EMPTY_MSG, line1, x1, cy, 1.0f32, COLOR_TEXT, true)
-        draw_plain(line2, x2, cy + lh + 4.0f32, COLOR_MUTED, true)
+        let msg: str = "Loading key binds..."
+        let mw: f32 = measure_plain(msg)
+        let mx_l: f32 = snap(max_f(inner_well.x + 4.0f32, inner_well.x + (inner_well.w - mw) * 0.5f32))
+        let my_l: f32 = snap(inner_well.y + (inner_well.h - lh) * 0.5f32)
+        kit_vanilla.mc_label_styled_sdk(UI_ID_EMPTY_MSG, msg, mx_l, my_l, 1.0f32, COLOR_MUTED, true)
     } else if row_count == 0u64 {
         let msg: str = if cs.show_free {
             "No matching available keys"
@@ -492,7 +540,13 @@ pub fn render_keybinds_screen(
         let row_x: f32 = inner_well.x + 4.0f32
         let row_w: f32 = max_f(20.0f32, inner_well.w - 8.0f32)
         let reset_w: f32 = min_f(RESET_BTN_W, max_f(36.0f32, snap(row_w * 0.18f32)))
-        let change_w: f32 = if row_w >= 320.0f32 { 92.0f32 } else { min_f(76.0f32, max_f(48.0f32, snap(row_w * 0.28f32))) }
+        let change_w: f32 = if row_w >= 360.0f32 {
+            106.0f32
+        } else if row_w >= 320.0f32 {
+            92.0f32
+        } else {
+            min_f(76.0f32, max_f(48.0f32, snap(row_w * 0.28f32)))
+        }
         let over_well: bool = point_in_rect(pointer_x, pointer_y, inner_well) && !over_ac_pre
 
         let ri: u64 = first_i
@@ -504,26 +558,11 @@ pub fn render_keybinds_screen(
                     .CategoryHeader { entry_idx } => {
                         let ei: u64 = entry_idx.to_u64()
                         if ei < cs.entries.len() {
-                            let cw: f32 = measure_plain(cs.entries[ei].category_label)
-                            let cx: f32 = snap(max_f(row_x, inner_well.x + (inner_well.w - cw) * 0.5f32))
-                            let cy: f32 = snap(ry + LIST_ROW_H - lh - 3.0f32)
-                            let rule_y: f32 = snap(cy + lh * 0.5f32)
-                            if cx - row_x > 10.0f32 {
-                                fill_rect(row_x, rule_y, cx - row_x - 6.0f32, 1.0f32, COLOR_CAT_RULE)
-                            }
-                            let right_start: f32 = cx + snap(cw) + 6.0f32
-                            let row_end: f32 = row_x + row_w
-                            if row_end - right_start > 4.0f32 {
-                                fill_rect(right_start, rule_y, row_end - right_start, 1.0f32, COLOR_CAT_RULE)
-                            }
-                            draw_plain(cs.entries[ei].category_label, cx, cy, COLOR_WHITE, true)
+                            draw_section_header(cs.entries[ei].category_label, inner_well, row_x, row_w, ry, lh)
                         }
                     },
                     .FreeHeader => {
-                        let cw: f32 = measure_plain(lbl.available_keys)
-                        let cx: f32 = snap(max_f(row_x, inner_well.x + (inner_well.w - cw) * 0.5f32))
-                        let cy: f32 = snap(ry + LIST_ROW_H - lh - 3.0f32)
-                        draw_plain(lbl.available_keys, cx, cy, COLOR_WHITE, true)
+                        draw_section_header(lbl.available_keys, inner_well, row_x, row_w, ry, lh)
                     },
                     .KeyRow { entry_idx } => {
                         let ei: u64 = entry_idx.to_u64()
@@ -554,9 +593,11 @@ pub fn render_keybinds_screen(
                             draw_plain(cs.entries[ei].display_name, row_x + 2.0f32, name_y, COLOR_TEXT, true)
                             marrow.Ui.pop_clip()
 
-                            let bind_id: str = "controlling.row.${entry_idx}.bind"
-                            let reset_id: str = "controlling.row.${entry_idx}.reset"
-                            if draw_key_button(th, bind_id, cs.entries[ei].key_label, ck, is_sel, allow_base_click, lh, r_change) {
+                            let nk: str = cs.entries[ei].name_key
+                            let bind_id: str = "controlling.row.${nk}.bind"
+                            let val_id: str = "controlling.row.${nk}.val"
+                            let reset_id: str = "controlling.row.${nk}.reset"
+                            if draw_key_button(th, bind_id, val_id, cs.entries[ei].key_label, ck, is_sel, allow_base_click, lh, r_change) {
                                 pending_capture_idx = entry_idx.to_i32()
                             }
                             let can_rst: bool = !entry_is_default(cs.entries[ei])
@@ -565,6 +606,11 @@ pub fn render_keybinds_screen(
                             }
                             if over_well && point_in_rect(pointer_x, pointer_y, r_change) {
                                 hovered_key_entry = entry_idx.to_i32()
+                                if !capturing {
+                                    want_cursor = marrow.CURSOR_POINTING_HAND
+                                }
+                            } else if over_well && can_rst && !capturing && point_in_rect(pointer_x, pointer_y, r_reset) {
+                                want_cursor = marrow.CURSOR_POINTING_HAND
                             }
                         }
                     },
@@ -576,22 +622,23 @@ pub fn render_keybinds_screen(
                                 fill_rect(row_r.x, row_r.y, row_r.w, row_r.h, COLOR_ROW_HOVER)
                             }
                             let disp_w: f32 = measure_plain(cs.known_keys[ki].display_name)
-                            let badge_w: f32 = snap(min_f(max_f(20.0f32, disp_w + 10.0f32), max_f(40.0f32, row_w * 0.42f32)))
+                            let badge_w: f32 = snap(min_f(max_f(22.0f32, disp_w + 12.0f32), max_f(44.0f32, row_w * 0.42f32)))
                             let badge_h: f32 = 15.0f32
                             let badge_x: f32 = row_x + row_w - badge_w - 2.0f32
                             let badge_y: f32 = snap(ry + (LIST_ROW_H - badge_h) * 0.5f32)
                             let badge_r: marrow.Rect = marrow.rect(badge_x, badge_y, badge_w, badge_h)
 
                             let left_txt: str = "${cs.known_keys[ki].name} - ${cs.known_keys[ki].key.code}"
+                            let free_id: str = "controlling.free.${cs.known_keys[ki].name}"
                             let left_max_w: f32 = max_f(8.0f32, badge_x - 6.0f32 - row_x)
                             let ty: f32 = snap(ry + (LIST_ROW_H - lh) * 0.5f32)
                             marrow.Ui.push_clip(marrow.rect(row_x, ry, left_max_w, LIST_ROW_H))
-                            draw_plain(left_txt, row_x + 2.0f32, ty, COLOR_TEXT, true)
+                            marrow.Ui.glyph_run(free_id, left_txt, snap(row_x + 2.0f32), ty, 0u8, 1.0f32, COLOR_TEXT, marrow.GLYPH_FLAG_SHADOW)
                             marrow.Ui.pop_clip()
 
                             fill_rect(badge_r.x, badge_r.y, badge_r.w, badge_r.h, COLOR_BADGE_BG)
                             frame_1px(badge_r, COLOR_BADGE_RIM)
-                            let btx: f32 = snap(max_f(badge_r.x + 3.0f32, badge_r.x + (badge_r.w - disp_w) * 0.5f32))
+                            let btx: f32 = snap(max_f(badge_r.x + 4.0f32, badge_r.x + (badge_r.w - disp_w) * 0.5f32))
                             let bty: f32 = snap(badge_r.y + (badge_r.h - lh) * 0.5f32)
                             marrow.Ui.push_clip(marrow.rect(badge_r.x + 2.0f32, badge_r.y + 1.0f32, max_f(0.0f32, badge_r.w - 4.0f32), badge_r.h - 2.0f32))
                             draw_plain(cs.known_keys[ki].display_name, btx, bty, COLOR_WHITE, true)
@@ -606,7 +653,11 @@ pub fn render_keybinds_screen(
     marrow.Ui.pop_clip()
 
     if pending_capture_idx >= 0i32 {
-        let _: bool = ctrl_begin_capture(mut cs, pending_capture_idx.to_u32())
+        if ctrl_begin_capture(mut cs, pending_capture_idx.to_u32()) {
+            // Clear UI focus immediately so an Escape pressed before the next frame unbinds.
+            marrow.Ui.set_focus(0u64)
+            cs.focus_request = FOCUS_REQ_NONE
+        }
     } else if pending_reset_idx >= 0i32 {
         let _: bool = ctrl_reset_one(mut cs, pending_reset_idx.to_u32())
     }
@@ -625,6 +676,19 @@ pub fn render_keybinds_screen(
     let sort_lbl: str = format_sort_label(lbl, cs.sort_order)
     let none_lbl: str = if cs.display_mode == .None { lbl.show_all.clone() } else { lbl.show_none.clone() }
     let conf_lbl: str = if cs.display_mode == .Conflicting { lbl.show_all.clone() } else { lbl.show_conflicts.clone() }
+    let reset_en: bool = ctrl_reset_button_enabled(cs)
+
+    if !capturing && !over_ac_pre {
+        if point_in_rect(pointer_x, pointer_y, r_free)
+            || point_in_rect(pointer_x, pointer_y, r_done)
+            || (filters_en && (point_in_rect(pointer_x, pointer_y, r_sort)
+                || point_in_rect(pointer_x, pointer_y, r_none)
+                || point_in_rect(pointer_x, pointer_y, r_conf)))
+            || (reset_en && point_in_rect(pointer_x, pointer_y, r_reset_all))
+        {
+            want_cursor = marrow.CURSOR_POINTING_HAND
+        }
+    }
 
     if draw_clipped_button(th, UI_ID_TOGGLE_FREE, lbl.toggle_free, true, allow_base_click, r_free) {
         ctrl_press_toggle_free(mut cs)
@@ -639,7 +703,6 @@ pub fn render_keybinds_screen(
         ctrl_press_show_conflicting(mut cs)
     }
 
-    let reset_en: bool = ctrl_reset_button_enabled(cs)
     let reset_clicked: bool = if cs.confirming_reset && reset_en {
         let c: bool = draw_clipped_button(th, UI_ID_RESET_ALL, "", true, allow_base_click, r_reset_all)
         let cw: f32 = measure_plain(lbl.confirm_reset)
@@ -676,7 +739,7 @@ pub fn render_keybinds_screen(
         ac_update_hover(mut cs.autocomplete, pointer_x, pointer_y, inner_x, inner_y, row_ac_w, AC_ROW_H)
 
         marrow.Ui.push_layer(.Popover)
-        fill_rect(ac_r.x, ac_r.y, ac_r.w, ac_r.h, COLOR_AC_BG)
+        fill_rect(ac_r.x, ac_r.y, ac_r.w, ac_h, COLOR_AC_BG)
         frame_1px(ac_r, COLOR_AC_BORDER)
         let p_inter: marrow.Interaction = marrow.Ui.sense_ex(UI_ID_AC_PANEL, marrow.UiRole.Panel, "", 0.0f32, false, true, ac_r)
         if p_inter.hovered {
@@ -706,6 +769,7 @@ pub fn render_keybinds_screen(
             )
             if r_inter.hovered {
                 marrow.Ui.capture_mouse()
+                want_cursor = marrow.CURSOR_POINTING_HAND
             }
             let hi: bool = is_sel || r_inter.hovered
             if hi {
@@ -742,6 +806,7 @@ pub fn render_keybinds_screen(
         } else if accept_idx >= 0i32 {
             if ctrl_accept_suggestion_at(mut cs, accept_idx.to_u64()) {
                 cs.search_focused = true
+                play_ui_click()
             }
         }
     }
@@ -759,6 +824,10 @@ pub fn render_keybinds_screen(
             let empty_lines: [str; 0] = []
             kit_vanilla.mc_tooltip_sdk("controlling.tip", cat_title, empty_lines)
         }
+    }
+
+    if want_cursor != marrow.CURSOR_DEFAULT {
+        marrow.Ui.request_cursor(want_cursor)
     }
 
     ScreenFrameResult {
