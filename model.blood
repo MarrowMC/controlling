@@ -67,6 +67,21 @@ pub enum KeyType {
     Mouse
 }
 
+/// Converts a `KeyType` into Marrow's `KEY_TYPE_*` wire byte.
+@budget(max_heap_allocs: 0)
+pub fn key_type_to_sdk(kt: KeyType) -> u8 {
+    match kt {
+        .Keyboard => marrow.KEY_TYPE_KEYBOARD,
+        .Mouse => marrow.KEY_TYPE_MOUSE,
+    }
+}
+
+/// Converts a Marrow `KEY_TYPE_*` wire byte into `KeyType`.
+@budget(max_heap_allocs: 0)
+pub fn key_type_from_sdk(v: u8) -> KeyType {
+    if v == marrow.KEY_TYPE_MOUSE { .Mouse } else { .Keyboard }
+}
+
 /// Exact `(type, code)` pair matching Minecraft `26.4.1` `InputConstants.Key.equals`.
 ///
 /// Pairing `key_type` with `code` prevents false collisions where SDL3 mouse
@@ -377,12 +392,20 @@ pub enum ConflictKind {
 }
 
 /// Classifies the conflict between two distinct `KeybindEntry` records (zero-alloc).
+///
+/// Matches vanilla MC `26.4.1` `KeyBindsList$KeyEntry.refreshEntry` by ignoring
+/// pairs where both bindings are unmodified vanilla defaults (such as `F3+<key>`
+/// `Category.DEBUG` bindings sharing `A`/`D`/`S`/`1..4`), while still flagging
+/// every conflict involving a rebound key or any Marrow mod `TBL_KEYBIND`.
 @budget(max_heap_allocs: 0)
 pub fn classify_pair_conflict(a: KeybindEntry, b: KeybindEntry) -> ConflictKind {
     if entry_is_unbound(a) || entry_is_unbound(b) {
         return .None
     }
     if a.key != b.key {
+        return .None
+    }
+    if !a.is_mod_keybind && !b.is_mod_keybind && entry_is_default(a) && entry_is_default(b) {
         return .None
     }
     if !contexts_conflict(a.context, b.context) {
@@ -620,8 +643,12 @@ pub struct ControllerState {
     pub conflicts: ConflictMatrix
     /// Current search bar UTF-8 text.
     pub search_text: str
-    /// Current search bar caret byte offset (defaults to `search_text.len()` until SDK exposes caret).
+    /// Current search bar caret byte offset (synced with `Ui.text_edit_cursor`).
     pub search_cursor: u32
+    /// Pending caret byte offset pushed via `Ui.text_edit_set_cursor` before the next draw (`-1` when none).
+    pub pending_cursor: i32
+    /// `true` when vanilla's blurred menu panorama/world background is active behind `MarrowScreen`.
+    pub menu_bg_active: bool
     /// `true` while the search box held focus on the most recent frame.
     pub search_focused: bool
     /// Pending focus change (`FOCUS_REQ_*`) applied at the start of the next `Hud2d` frame.
@@ -665,6 +692,8 @@ pub fn controller_new() -> ControllerState {
         conflicts: conflict_matrix_new()
         search_text: ""
         search_cursor: 0u32
+        pending_cursor: -1i32
+        menu_bg_active: false
         search_focused: false
         focus_request: FOCUS_REQ_NONE
         search_scratch: search_scratch_new()
@@ -876,6 +905,7 @@ pub fn ctrl_load_catalog(
 pub fn ctrl_on_open(mut cs: ControllerState) {
     cs.search_text = ""
     cs.search_cursor = 0u32
+    cs.pending_cursor = 0i32
     cs.search_focused = false
     cs.focus_request = FOCUS_REQ_SEARCH
     cs.display_mode = .All
@@ -1134,9 +1164,19 @@ pub fn ctrl_set_search(mut cs: ControllerState, text: str, cursor_byte: u32) {
     }
 }
 
+/// Updates only the search caret byte offset and refreshes autocomplete when it moves.
+pub fn ctrl_set_cursor(mut cs: ControllerState, cursor_byte: u32) {
+    let cur: u32 = floor_utf8_boundary(cs.search_text, cursor_byte.to_u64()).to_u32()
+    if cur != cs.search_cursor {
+        cs.search_cursor = cur
+        ctrl_refresh_suggestions(mut cs)
+    }
+}
+
 /// Clears the search text (right-click or quick-clear button) and keeps suggestions fresh.
 pub fn ctrl_clear_search(mut cs: ControllerState) {
     ctrl_set_search(mut cs, "", 0u32)
+    cs.pending_cursor = 0i32
 }
 
 /// Inserts the suggestion at global index `idx` into `search_text`, returning `true` when applied.
@@ -1147,6 +1187,7 @@ pub fn ctrl_accept_suggestion_at(mut cs: ControllerState, idx: u64) -> bool {
     let (next_text, next_cur): (str, u32) = apply_suggestion(cs.search_text, cs.autocomplete.suggestions[idx])
     cs.search_text = move next_text
     cs.search_cursor = next_cur
+    cs.pending_cursor = next_cur.to_i32()
     cs.focus_request = FOCUS_REQ_SEARCH
     ctrl_filter_keys(mut cs)
     ctrl_refresh_suggestions(mut cs)
@@ -1236,7 +1277,8 @@ priv fn lookup_key_strings(cs: ControllerState, key: InputKey, unbound_label: st
     }
 }
 
-priv fn format_mod_label(base: str, mod_mask: u16) -> str {
+/// Prepends human-readable modifier prefixes (`CTRL + `, `SHIFT + `, `ALT + `, `SUPER + `) to `base`.
+pub fn format_mod_label(base: str, mod_mask: u16) -> str {
     let m: u16 = mod_mask & KEYMOD_ALL
     if m == KEYMOD_NONE {
         return base.clone()
@@ -1322,7 +1364,7 @@ pub fn ctrl_capture_key_press(
         if is_esc {
             return .Pending
         }
-        if key_is_unknown(pressed) || sdl_scancode < 0i32 {
+        if key_is_unknown(pressed) || sdl_scancode < 0i32 || sdl_scancode > marrow.KEYBIND_MAX_KEYBOARD_CODE {
             return .Pending
         }
         if key_is_unknown(cs.capture.last_modifier) && key_is_modifier(pressed) {
@@ -1339,7 +1381,7 @@ pub fn ctrl_capture_key_press(
         commit_binding_change(mut cs, idx, key_unknown(), KEYMOD_NONE, now_ms, unbound_label)
         return .Committed
     }
-    if key_is_unknown(pressed) || sdl_scancode < 0i32 {
+    if key_is_unknown(pressed) || sdl_scancode < 0i32 || sdl_scancode > marrow.KEYBIND_MAX_KEYBOARD_CODE {
         return .Pending
     }
     commit_binding_change(mut cs, idx, pressed, KEYMOD_NONE, now_ms, unbound_label)

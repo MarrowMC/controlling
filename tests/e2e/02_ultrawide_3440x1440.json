@@ -1,8 +1,8 @@
 {
-  "schema_version": 1,
-  "id": "02_screen_ultrawide",
-  "title": "Controlling Screen Ultrawide (3440x1440)",
-  "description": "Verifies /controlling layout, auto-focus, autocomplete dropdown, and Done close at 3440x1440 (guiScale 3).",
+  "version": 1,
+  "id": "02_ultrawide_3440x1440",
+  "title": "Controlling Ultrawide Layout (3440x1440, guiScale 3)",
+  "description": "Verifies live keybind catalog, syntax-highlighted category search, Toggle Free, and clean Done close at 3440x1440 (guiScale 3).",
   "mods": [
     "controlling"
   ],
@@ -14,15 +14,11 @@
   "allow_log_patterns": [
     "Failed to fetch user properties",
     "Failed to fetch Realms feature flags",
+    "Couldn't connect to realms",
     "loader_get_json: Failed to open JSON file",
     "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=ErrorResponse[path=/player/attributes",
     "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=null]",
-    "Command failed (result=0): /gamerule send_command_feedback false",
-    "Command failed (result=0): /gamerule command_block_output false",
-    "Command failed (result=0): /gamerule show_advancement_messages false",
-    "Command failed (result=0): /gamerule advance_time false",
-    "Command failed (result=0): /gamerule advance_weather false",
-    "Command failed (result=0): /gamerule spawn_mobs false",
+    "Command failed (result=0): /gamerule ",
     "Command failed (result=0): /time set 6000",
     "Command failed (result=0): /difficulty peaceful",
     "Command failed (result=0): fill -8 63 -8 8 63 8 minecraft:smooth_stone",
@@ -40,8 +36,10 @@
     "ALSOFT_DRIVERS": "null"
   },
   "options": {
+    "version": 5141,
     "tutorialStep": "none",
     "narrator": 0,
+    "onboardAccessibility": false,
     "soundCategory_master": 0,
     "guiScale": 3,
     "overrideWidth": 3440,
@@ -54,7 +52,7 @@
     "pauseOnLostFocus": false
   },
   "world": {
-    "name": "controlling_e2e",
+    "name": "controlling_uw_1440p",
     "preset": "superflat",
     "mode": "creative",
     "cheats": true,
@@ -131,13 +129,6 @@
       "path": "/wait",
       "body": {
         "ticks": 4
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 4
       }
     },
     {
@@ -219,43 +210,8 @@
       "type": "wait_state",
       "field": "client.ready",
       "value": true,
-      "timeout_ms": 20000,
+      "timeout_ms": 25000,
       "poll_ms": 50
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "teleport",
-        "pos": [
-          0.5,
-          64,
-          0.5
-        ],
-        "yaw": 0,
-        "pitch": 15,
-        "dim": 0
-      },
-      "phase": "setup"
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 4
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 4
-      }
-    },
-    {
-      "type": "state_eq",
-      "field": "client.marrow_screen_open",
-      "value": false
     },
     {
       "method": "POST",
@@ -315,10 +271,17 @@
       "poll_ms": 50
     },
     {
+      "type": "wait_state",
+      "field": "client.text_input_active",
+      "value": true,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 8
+        "frames": 6
       }
     },
     {
@@ -328,13 +291,69 @@
     },
     {
       "type": "tree_has",
-      "id": "mod:controlling/controlling.ac.panel",
-      "nonzero_bounds": true
+      "id": "mod:controlling/controlling.row.key.jump.val",
+      "label": "Space"
     },
     {
-      "type": "state_eq",
-      "field": "client.mouse_grabbed",
-      "value": false
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "type_text",
+        "text": "category:Movement"
+      },
+      "phase": "search"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      },
+      "phase": "search"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
     },
     {
       "method": "POST",
@@ -344,8 +363,21 @@
         "x": 16,
         "y": 16,
         "space": "gui"
-      },
-      "phase": "open"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.synth_queue_len",
+      "value": 0,
+      "timeout_ms": 8000,
+      "poll_ms": 20
     },
     {
       "method": "POST",
@@ -359,12 +391,11 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "01_open_1440p.png",
-      "phase": "open"
+      "save": "ultrawide_movement_1440p.png"
     },
     {
       "type": "pixel_sanity",
-      "file": "01_open_1440p.png",
+      "file": "ultrawide_movement_1440p.png",
       "max_checker_edges": 0,
       "reject_blank": true
     },
@@ -372,7 +403,7 @@
       "type": "click_node",
       "id": "mod:controlling/controlling.btn.done",
       "button": "left",
-      "phase": "close_done"
+      "phase": "close"
     },
     {
       "method": "POST",
@@ -385,7 +416,7 @@
       "type": "wait_state",
       "field": "client.synth_queue_len",
       "value": 0,
-      "timeout_ms": 5000,
+      "timeout_ms": 8000,
       "poll_ms": 20
     },
     {

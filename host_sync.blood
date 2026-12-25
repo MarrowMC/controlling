@@ -1,0 +1,269 @@
+namespace controlling
+
+// Host bridge between `ControllerState` and Marrow's native keybind, known-key,
+// `InputWrite`, `Ui.text_edit` span, and client UI sound APIs.
+
+/// Maximum keybind records fetched from the host mirror to bound memory.
+priv const MAX_HOST_KEYBINDS: u32 = 4096u32
+/// Maximum known-key records fetched from the host mirror to bound memory.
+priv const MAX_HOST_KNOWN_KEYS: u32 = 2048u32
+/// Vanilla UI button click sound event ID.
+priv const SOUND_UI_BUTTON_CLICK: str = "minecraft:ui.button.click"
+/// Vanilla `AbstractButton.playDownSound` volume (`0.25`).
+priv const SOUND_UI_CLICK_VOLUME: f32 = 0.25f32
+
+priv fn decode_utf8_prefix(buf: [u8], total: u32) -> str {
+    if total == 0u32 {
+        return ""
+    }
+    let raw_n: u64 = if total.to_u64() < buf.len() { total.to_u64() } else { buf.len() }
+    let n: u64 = floor_utf8_boundary(buf, raw_n)
+    if n == 0u64 || !std.bytes.is_valid_utf8(buf[0u64..n]) {
+        return ""
+    }
+    try { std.text.from_utf8_slice(buf[0u64..n])? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn read_keybind_text(index: u32, kind: u8) -> str needs { marrow.Input } {
+    let small: [u8; 256] = [0u8; 256]
+    let total: u32 = marrow.Input.keybind_text(index, kind, mut small)
+    if total == 0u32 {
+        return ""
+    }
+    if total <= 256u32 {
+        return decode_utf8_prefix(small, total)
+    }
+    let big: [u8; 1024] = [0u8; 1024]
+    let total2: u32 = marrow.Input.keybind_text(index, kind, mut big)
+    decode_utf8_prefix(big, total2)
+}
+
+priv fn read_known_key_text(index: u32, kind: u8) -> str needs { marrow.Input } {
+    let small: [u8; 256] = [0u8; 256]
+    let total: u32 = marrow.Input.known_key_text(index, kind, mut small)
+    if total == 0u32 {
+        return ""
+    }
+    if total <= 256u32 {
+        return decode_utf8_prefix(small, total)
+    }
+    let big: [u8; 1024] = [0u8; 1024]
+    let total2: u32 = marrow.Input.known_key_text(index, kind, mut big)
+    decode_utf8_prefix(big, total2)
+}
+
+/// Synchronizes `cs` from Marrow's `Options.keyMappings` and `InputConstants.Key.NAME_MAP`
+/// mirror whenever `Input.keybinds_revision()` changes.
+///
+/// Returns `true` when a new snapshot was loaded, or `false` when already current
+/// or before the host `Options` mirror is ready (`revision == 0`).
+pub fn sync_host_catalog(mut cs: ControllerState) -> bool needs { marrow.Input } {
+    let rev: u64 = marrow.Input.keybinds_revision()
+    if rev == 0u64 {
+        return false
+    }
+    if cs.host_synced && cs.host_revision == rev {
+        return false
+    }
+
+    let raw_kb_cnt: u32 = marrow.Input.keybind_count()
+    let kb_cnt: u32 = if raw_kb_cnt > MAX_HOST_KEYBINDS { MAX_HOST_KEYBINDS } else { raw_kb_cnt }
+    let entries: Vec<KeybindEntry> = Vec.with_capacity<KeybindEntry>(kb_cnt.to_u64())
+    let kb_chunk: [marrow.KeybindInfo; 32] = [marrow.keybind_info_empty(); 32]
+    let start: u32 = 0u32
+    while start < kb_cnt {
+        let got: u32 = marrow.Input.keybinds(start, mut kb_chunk)
+        if got == 0u32 {
+            break
+        }
+        let lim: u32 = if start + got > kb_cnt { kb_cnt - start } else { got }
+        let i: u32 = 0u32
+        while i < lim {
+            let info: marrow.KeybindInfo = kb_chunk[i.to_u64()]
+            let idx: u32 = start + i
+            let name_key: str = read_keybind_text(idx, marrow.KEYBIND_TEXT_NAME_KEY)
+            let disp_raw: str = read_keybind_text(idx, marrow.KEYBIND_TEXT_DISPLAY_NAME)
+            let display_name: str = if disp_raw.is_empty() { name_key.clone() } else { disp_raw }
+            let category_key: str = read_keybind_text(idx, marrow.KEYBIND_TEXT_CATEGORY_KEY)
+            let cat_raw: str = read_keybind_text(idx, marrow.KEYBIND_TEXT_CATEGORY_LABEL)
+            let category_label: str = if cat_raw.is_empty() { category_key.clone() } else { cat_raw }
+            let key_name: str = read_keybind_text(idx, marrow.KEYBIND_TEXT_KEY_NAME)
+            let key_lbl_raw: str = read_keybind_text(idx, marrow.KEYBIND_TEXT_KEY_LABEL)
+            let default_key_name: str = read_keybind_text(idx, marrow.KEYBIND_TEXT_DEFAULT_KEY_NAME)
+            let def_lbl_raw: str = read_keybind_text(idx, marrow.KEYBIND_TEXT_DEFAULT_KEY_LABEL)
+
+            let key: InputKey = InputKey { key_type: key_type_from_sdk(info.key_type), code: info.key_code }
+            let default_key: InputKey = InputKey { key_type: key_type_from_sdk(info.default_key_type), code: info.default_key_code }
+            let mod_mask: u16 = info.mod_mask & KEYMOD_ALL
+            let default_mod_mask: u16 = info.default_mod_mask & KEYMOD_ALL
+            let key_label: str = if !key_is_unknown(key) && mod_mask != KEYMOD_NONE {
+                format_mod_label(key_lbl_raw, mod_mask)
+            } else {
+                key_lbl_raw
+            }
+            let default_key_label: str = if !key_is_unknown(default_key) && default_mod_mask != KEYMOD_NONE {
+                format_mod_label(def_lbl_raw, default_mod_mask)
+            } else {
+                def_lbl_raw
+            }
+
+            entries.push(KeybindEntry {
+                id_hash: info.id_hash
+                name_key: move name_key
+                display_name: move display_name
+                category_key: move category_key
+                category_label: move category_label
+                category_order: info.category_order
+                order: info.order
+                key
+                key_name: move key_name
+                key_label: move key_label
+                default_key
+                default_key_name: move default_key_name
+                default_key_label: move default_key_label
+                mod_mask
+                default_mod_mask
+                context: key_context_from_u8(info.context)
+                is_mod_keybind: (info.flags & marrow.KEYBIND_FLAG_MOD) != 0u32
+                is_toggle: (info.flags & marrow.KEYBIND_FLAG_TOGGLE) != 0u32
+                supports_modifiers: (info.flags & marrow.KEYBIND_FLAG_SUPPORTS_MODS) != 0u32
+            })
+            i += 1u32
+        }
+        start += lim
+    }
+
+    let raw_kk_cnt: u32 = marrow.Input.known_key_count()
+    let kk_cnt: u32 = if raw_kk_cnt > MAX_HOST_KNOWN_KEYS { MAX_HOST_KNOWN_KEYS } else { raw_kk_cnt }
+    let known: Vec<KnownKey> = Vec.with_capacity<KnownKey>(kk_cnt.to_u64())
+    let kk_chunk: [marrow.KnownKeyInfo; 64] = [marrow.known_key_info_empty(); 64]
+    let kstart: u32 = 0u32
+    while kstart < kk_cnt {
+        let got: u32 = marrow.Input.known_keys(kstart, mut kk_chunk)
+        if got == 0u32 {
+            break
+        }
+        let lim: u32 = if kstart + got > kk_cnt { kk_cnt - kstart } else { got }
+        let i: u32 = 0u32
+        while i < lim {
+            let kinfo: marrow.KnownKeyInfo = kk_chunk[i.to_u64()]
+            let idx: u32 = kstart + i
+            let name: str = read_known_key_text(idx, marrow.KNOWN_KEY_TEXT_NAME)
+            let disp_raw: str = read_known_key_text(idx, marrow.KNOWN_KEY_TEXT_DISPLAY_NAME)
+            let display_name: str = if disp_raw.is_empty() { name.clone() } else { disp_raw }
+            let key: InputKey = if (kinfo.flags & marrow.KNOWN_KEY_FLAG_UNKNOWN) != 0u8 {
+                key_unknown()
+            } else {
+                InputKey { key_type: key_type_from_sdk(kinfo.key_type), code: kinfo.code }
+            }
+            known.push(KnownKey {
+                key
+                name: move name
+                display_name: move display_name
+            })
+            i += 1u32
+        }
+        kstart += lim
+    }
+
+    ctrl_load_catalog(mut cs, rev, move entries, move known)
+    true
+}
+
+/// Drains all queued `KeybindMutation` records from `cs` into `marrow.InputWrite` in FIFO order.
+///
+/// Returns the number of accepted host mutation calls.
+pub fn drain_host_mutations(mut cs: ControllerState) -> u32 needs { marrow.InputWrite, marrow.Core } {
+    if cs.pending_mutations.is_empty() {
+        return 0u32
+    }
+    let muts: Vec<KeybindMutation> = ctrl_take_mutations(mut cs)
+    let accepted: u32 = 0u32
+    let i: u64 = 0u64
+    while i < muts.len() {
+        let m: KeybindMutation = muts[i]
+        let ok: bool = match m {
+            .SetKey { id_hash, key, mod_mask } => {
+                let kt: u8 = key_type_to_sdk(key.key_type)
+                let mm: u16 = mod_mask & KEYMOD_ALL
+                if marrow.keybind_target_valid(kt, key.code, mm) {
+                    marrow.InputWrite.keybind_set(id_hash, kt, key.code, mm)
+                } else {
+                    false
+                }
+            },
+            .ResetOne { id_hash } => marrow.InputWrite.keybind_reset(id_hash),
+            .ResetAll => marrow.InputWrite.keybind_reset_all(),
+            .SaveOptions => {
+                let saved: bool = marrow.InputWrite.keybind_save()
+                if !saved {
+                    cs.dirty_options = true
+                }
+                saved
+            },
+        }
+        if ok {
+            accepted += 1u32
+        } else {
+            marrow.Core.log(.Warn, "Controlling: host rejected queued keybind mutation.")
+            // Force a catalog resync on the next check if a mutation was rejected.
+            cs.host_revision = 0u64
+        }
+        i += 1u64
+    }
+    accepted
+}
+
+/// Plays vanilla's crisp `minecraft:ui.button.click` sound on `SOUND_SOURCE_UI`.
+pub fn play_ui_click() needs { marrow.Ui } {
+    let h: u64 = std.hash.xxh64(SOUND_UI_BUTTON_CLICK, 0u64)
+    let origin: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let _: bool = marrow.Ui.play_client_sound(h, marrow.SOUND_SOURCE_UI, SOUND_UI_CLICK_VOLUME, 1.0f32, true, origin)
+}
+
+/// Converts `sc.spans[0..sc.span_count]` into `marrow.TextStyleSpan` entries for
+/// `Ui.text_edit_set_spans` (zero heap allocations). Returns the count written.
+@budget(max_heap_allocs: 0)
+pub fn build_style_spans(sc: SearchScratch, mut out: [marrow.TextStyleSpan]) -> u64 {
+    let cap: u64 = if out.len() < marrow.MAX_TEXT_STYLE_SPANS { out.len() } else { marrow.MAX_TEXT_STYLE_SPANS }
+    let n: u64 = sc.span_count.to_u64()
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n && written < cap {
+        let sp: FormatSpan = sc.spans[i]
+        if sp.end > sp.start {
+            match sp.style {
+                .Plain => {},
+                .Key => {
+                    out[written] = marrow.TextStyleSpan {
+                        start: sp.start
+                        end: sp.end
+                        rgba: COLOR_SEARCH_KEY
+                        flags: 0u8
+                    }
+                    written += 1u64
+                },
+                .Term => {
+                    out[written] = marrow.TextStyleSpan {
+                        start: sp.start
+                        end: sp.end
+                        rgba: COLOR_SEARCH_TERM
+                        flags: 0u8
+                    }
+                    written += 1u64
+                },
+                .Invalid => {
+                    out[written] = marrow.TextStyleSpan {
+                        start: sp.start
+                        end: sp.end
+                        rgba: COLOR_SEARCH_INVALID
+                        flags: marrow.TEXT_SPAN_FLAG_UNDERLINE
+                    }
+                    written += 1u64
+                },
+            }
+        }
+        i += 1u64
+    }
+    written
+}
