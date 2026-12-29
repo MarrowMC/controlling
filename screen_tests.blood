@@ -309,6 +309,7 @@ test "simhost_lifecycle_commands_two_step_escape_and_no_leak" {
         marrow.sim_set_event_cancelled(s, false)
         on_input()
         assert marrow.sim_event_cancelled(s)
+        marrow.sim_advance_frame(s)
         assert !marrow.Ui.gui_screen_open()
 
         // Deferred open expires after PENDING_OPEN_TIMEOUT_TICKS.
@@ -323,6 +324,7 @@ test "simhost_lifecycle_commands_two_step_escape_and_no_leak" {
         }
         marrow.sim_set_gui_screen(s, false, 0u32)
         on_client_tick()
+        marrow.sim_advance_frame(s)
         assert !marrow.Ui.gui_screen_open()
 
         // Shutdown is idempotent and leaves no ghost screen on re-init.
@@ -330,10 +332,12 @@ test "simhost_lifecycle_commands_two_step_escape_and_no_leak" {
         on_client_command()
         assert marrow.Ui.gui_screen_open()
         on_shutdown()
+        marrow.sim_advance_frame(s)
         assert !marrow.Ui.gui_screen_open()
         assert marrow.Core.state_handle_get() == 0u64
         on_shutdown()
         on_init()
+        marrow.sim_advance_frame(s)
         assert !marrow.Ui.gui_screen_open()
         on_shutdown()
     }
